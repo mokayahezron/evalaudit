@@ -17,6 +17,7 @@ from ._types import (
     BTResult,
     ComparisonResult,
     Finding,
+    InsufficientDataError,
     JudgeValidation,
     KappaResult,
     LengthBias,
@@ -61,4 +62,5 @@ __all__ = [
     "AuditReport",
     "Finding",
     "SkippedCheck",
+    "InsufficientDataError",
 ]

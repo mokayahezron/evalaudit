@@ -17,7 +17,9 @@ The human-baseline section at the end adds a fourth reference, the MT-Bench
 figures published in analysis/mt-bench.md.
 """
 
+import dataclasses
 import math
+import re
 from pathlib import Path
 
 import numpy as np
@@ -116,6 +118,28 @@ NOTE_NO_LENGTH_VARIATION = (
 NOTE_SEPARATED = (
     "length difference splits the outcome perfectly, so the coefficient is unbounded"
 )
+# Added in 0.7.0. Quasi-complete separation and too few pairs used to fall
+# through to Newton and come out as "the fit did not converge".
+NOTE_QUASI_SEPARATED = (
+    "length difference splits the outcome perfectly except for ties at the "
+    "cut, so the coefficient is unbounded"
+)
+NOTE_TOO_FEW_PAIRS = (
+    "a slope and an intercept cannot both be estimated from fewer than three "
+    "pairs"
+)
+NOTE_NO_CONVERGENCE = "the fit did not converge"
+
+# The status codes LengthBias carries for each fit, spelled out by hand.
+# audit reads these, so a rename has to fail here first.
+STATUS_FITTED = "fitted"
+STATUS_TOO_FEW_PAIRS = "too_few_pairs"
+STATUS_NO_OUTCOME_VARIATION = "no_outcome_variation"
+STATUS_NO_PREDICTOR_VARIATION = "no_predictor_variation"
+STATUS_COMPLETE_SEPARATION = "complete_separation"
+STATUS_QUASI_SEPARATION = "quasi_separation"
+STATUS_NOT_CONVERGED = "not_converged"
+STATUS_NOT_RUN = "not_run"
 
 # Slices thinner than this get a hedge in the summary even when they clear
 # the interval. Same number ScoreCI uses to call an estimate weak.
@@ -260,8 +284,11 @@ def quality_pairs(n, rng, length_per_quality=120.0, judge_length_weight=0.0,
     """
     q_a = rng.normal(0, 1, n)
     q_b = rng.normal(0, 1, n)
-    len_a = 400 + length_per_quality * q_a + rng.normal(0, length_noise, n)
-    len_b = 400 + length_per_quality * q_b + rng.normal(0, length_noise, n)
+    # Centred at 1000 so no length comes out negative, which length_bias
+    # refuses from 0.7.0. Both fits read only the difference between the two
+    # lengths, so moving both by the same amount changes no figure.
+    len_a = 1000 + length_per_quality * q_a + rng.normal(0, length_noise, n)
+    len_b = 1000 + length_per_quality * q_b + rng.normal(0, length_noise, n)
 
     human = (q_a > q_b).astype(int)
 
@@ -284,12 +311,72 @@ def human_oriented_difference(human, lengths):
     return passed - picked
 
 
+def profile_reference(x, y, confidence=0.95):
+    """Slope, profile likelihood interval and likelihood ratio p-value, by
+    searching the log likelihood itself with scipy.optimize.
+
+    The package solves score equations with its own Newton steps. Nothing
+    here does. BFGS finds the slope and the intercept. At a fixed slope a
+    bounded search finds the best intercept. Each bound is the slope at
+    which twice the fall in the log likelihood reaches the chi-squared
+    quantile on 1 degree of freedom, and the p-value is the chance of a fall
+    as large as the one at a slope of zero.
+    """
+    from scipy import optimize, stats as sp_stats
+
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    spread = float(np.std(x))
+    u = (x - x.mean()) / spread
+
+    def loss(a, b):
+        eta = a + b * u
+        return float(np.sum(np.logaddexp(0.0, eta) - y * eta))
+
+    def gradient(v):
+        miss = 1 / (1 + np.exp(-(v[0] + v[1] * u))) - y
+        return np.array([miss.sum(), miss @ u])
+
+    start = math.log(y.mean() / (1 - y.mean()))
+    best = optimize.minimize(
+        lambda v: loss(*v), [start, 0.0], jac=gradient, method="BFGS",
+        options={"gtol": 1e-10},
+    )
+
+    def fall(b):
+        eta = b * u
+        least = optimize.minimize_scalar(
+            lambda a: loss(a, b), method="bounded",
+            bounds=(start - eta.max() - 1, start - eta.min() + 1),
+            options={"xatol": 1e-11},
+        ).fun
+        return 2 * (least - best.fun)
+
+    limit = sp_stats.chi2.ppf(confidence, 1)
+
+    def bound(side):
+        far = 1.0
+        while fall(best.x[1] + side * far) < limit:
+            far *= 2
+        return best.x[1] + side * optimize.brentq(
+            lambda t: fall(best.x[1] + side * t) - limit, 0.0, far,
+            xtol=1e-13,
+        )
+
+    return (
+        best.x[1] / spread, bound(-1) / spread, bound(1) / spread,
+        float(sp_stats.chi2.sf(fall(0.0), 1)),
+    )
+
+
 def statsmodels_logit(x, y):
-    """Slope, its 95% interval and its p-value, from statsmodels."""
+    """Slope from statsmodels, with the 95% interval and the p-value from
+    profile_reference. statsmodels gives a Wald interval, which the package
+    reported until 0.7.0."""
     design = sm.add_constant(np.asarray(x, dtype=float))
     fit = sm.Logit(np.asarray(y, dtype=float), design).fit(disp=0)
-    lo, hi = fit.conf_int(alpha=0.05)[1]
-    return float(fit.params[1]), float(lo), float(hi), float(fit.pvalues[1])
+    _, lo, hi, p = profile_reference(x, y)
+    assert p == pytest.approx(float(fit.llr_pvalue), rel=1e-6, abs=1e-12)
+    return float(fit.params[1]), lo, hi, p
 
 
 # --------------------------------------------------------------------------
@@ -582,9 +669,18 @@ def test_bootstrap_coverage():
     """The 95% interval should cover the population figure about 95% of the
     time when items are drawn from a fixed pool.
 
-    Same construction as the coverage test in test_agreement.py, and the same
-    slack on the bounds. Alpha's sampling distribution is skewed and the
-    percentile bootstrap does not fully correct for that.
+    Same construction as the coverage test in test_agreement.py. Alpha's
+    sampling distribution is skewed and the percentile bootstrap does not
+    fully correct for that.
+
+    Band arithmetic. examples/coverage_validation_study.py ran 2,000
+    datasets of this design on seed 2413 and measured 0.9545, standard
+    error 0.0047. The band is 0.9545 plus or minus 3.29 times sqrt(0.9545 *
+    0.0455 / 200 + 0.0047 ** 2) = 0.0509, so 0.903 to 1.005, a false-alarm
+    rate of 0.001. The high edge stays at the old 0.99. Seed 15 gives
+    0.965. Power against a true coverage moved by 3 and 1.5 points down and
+    1.5 and 3 up: 0.12, 0.02, 0.01, 0.18. With 200 datasets only a large
+    shortfall fails here.
     """
     rng = np.random.default_rng(15)
     pool = 6000
@@ -605,7 +701,7 @@ def test_bootstrap_coverage():
             covered += 1
 
     rate = covered / trials
-    assert 0.88 <= rate <= 0.99, f"coverage was {rate:.3f}"
+    assert 0.903 <= rate <= 0.99, f"coverage was {rate:.3f}"
 
 
 # --------------------------------------------------------------------------
@@ -1017,14 +1113,16 @@ def test_summary_refuses_a_slice_when_the_top_row_has_no_figure(
     assert_slice_naming_rule(r)
 
 
-def test_summary_hedges_a_thin_slice_it_does_name():
-    """A slice can clear the interval on 15 items and still be thin enough
-    that the reader should hear the count before acting.
+def test_summary_calls_a_thin_slice_below_the_interval_provisional():
+    """A slice of 15 items can sit clear below the overall interval and
+    still be too thin to name as the worst slice.
 
-    The fixture names the slice with room to spare. The overall lower bound
-    sits near 0.94 and the thin slice near 0.0, checked across ten seeds
-    before this assertion was written, so the naming branch is reached and
-    the hedge is what is actually under test.
+    worst_slice stays None and the summary never says "Worst slice". It
+    still describes the slice, gives its count and calls the gap
+    provisional. The overall lower bound sits near 0.94 and the thin slice
+    near 0.0, checked across ten seeds before this assertion was written,
+    so the slice sits below with room to spare and the thin-slice sentence
+    is what is actually under test.
     """
     rng = np.random.default_rng(35)
     human, judge, slices = sliced_data(
@@ -1033,11 +1131,14 @@ def test_summary_hedges_a_thin_slice_it_does_name():
 
     r = judge_validation(human, judge, slices=slices, n_boot=500, seed=36)
 
-    assert r.worst_slice == "borderline"
+    # Below 30 items worst_slice stays None and "Worst slice" is not said.
+    # The sentence still names the slice, its count and the hedge.
+    assert r.worst_slice is None
     row = r.by_slice.iloc[0]
     assert int(row["n_items"]) == 15
     assert row["n_items"] < THIN_SLICE
-    assert NAMES_A_SLICE in r.summary()
+    assert NAMES_A_SLICE not in r.summary()
+    assert " Slice 'borderline' agrees at" in r.summary()
     assert "15 items" in r.summary()
     assert "provisional" in r.summary().lower()
 
@@ -1358,9 +1459,19 @@ def test_a_stray_swapped_pair_does_not_flip_the_design():
 def test_one_stray_swapped_pair_is_counted_in_the_singular():
     """One pair run both ways, among a hundred run once. The summary said
     "1 pairs were also run". Compared whole, so the numbers are pinned with
-    the grammar."""
+    the grammar.
+
+    The second judgement of that pair used to count as a 101st, beside
+    "Each pair was judged once". Each pair now gives one judgement, so the
+    figures are 48 of 100, with the interval from statsmodels and the
+    p-value from the hand-written sum."""
     rng = np.random.default_rng(44)
     frame = randomised_frame(100, 0.5, rng)
+    wins = int((frame["winner"] == frame["option_a"]).sum())
+    lo, hi = proportion_confint(wins, 100, alpha=0.05, method="beta")
+    assert wins == 48
+    assert (round(lo, 3), round(hi, 3)) == (0.379, 0.582)
+    assert round(exact_two_sided_p(wins, 100), 4) == 0.7644
     swap = frame.head(1).rename(
         columns={"option_a": "option_b", "option_b": "option_a"}
     )[COMPARISON_COLUMNS]
@@ -1369,16 +1480,18 @@ def test_one_stray_swapped_pair_is_counted_in_the_singular():
     r = position_bias(frame)
 
     assert (r.design, r.n_both_orders, r.n_ties) == ("randomised", 1, 0)
+    assert (r.n_judgements, r.n_repeats) == (100, 1)
     assert r.summary() == (
-        "Each pair was judged once, so this reports the position-A win rate. "
-        "Position A won 47.5% of 101 judgements (95% CI: 37.5% to 57.7%, "
-        "exact binomial p=0.6908). The interval includes 50%, so the data "
-        "cannot show that position moved the judge. That does not mean the "
-        "judge ignores position. This assumes presentation order was "
+        "This counts one judgement from each pair and reports the position-A "
+        "win rate. Position A won 48.0% of 100 judgements (95% CI: 37.9% to "
+        "58.2%, exact binomial p=0.7644). The interval includes 50%, so the "
+        "data cannot show that position moved the judge. That does not mean "
+        "the judge ignores position. This assumes presentation order was "
         "randomised, which the data cannot confirm. If the same system sat in "
         "position A each time, the same number appears when that system is "
         "simply better. 1 pair was also run in the reverse order, too few to "
-        "change which analysis applies."
+        "change which analysis applies. 1 repeat judgement of a pair already "
+        "counted was left out, since repeats of one pair are not independent."
     )
 
 
@@ -1688,7 +1801,9 @@ def test_a_randomised_frame_of_ties_reports_no_rate():
 def test_a_randomised_frame_of_ties_still_counts_a_pair_run_in_reverse():
     """Three pairs, every judgement a tie, and one pair also run in the
     reverse order. One of three is under half, so the design stays
-    randomised, and the summary still mentions the pair run both ways."""
+    randomised, and the summary still mentions the pair run both ways. That
+    pair was judged twice, so the summary does not say each pair was judged
+    once."""
     frame = pd.DataFrame(
         [
             ("p0", "x", "y", None), ("p0", "y", "x", None),
@@ -1702,10 +1817,10 @@ def test_a_randomised_frame_of_ties_still_counts_a_pair_run_in_reverse():
     assert r.n_decisive == 0
     assert r.n_both_orders == 1
     assert r.summary() == (
-        "Each pair was judged once, so this would report the position-A win "
-        "rate. Every judgement was a tie, so there is no rate to report and "
-        "nothing here tests position. 1 pair was also run in the reverse "
-        "order, too few to change which analysis applies."
+        "This would count one judgement from each pair and report the "
+        "position-A win rate. Every judgement was a tie, so there is no rate "
+        "to report and nothing here tests position. 1 pair was also run in "
+        "the reverse order, too few to change which analysis applies."
     )
 
 
@@ -1792,12 +1907,14 @@ def test_a_pair_scored_on_a_later_couple_changes_the_figures():
         "consistency rate. The judge named the same output under both "
         "orderings on 66.7% of 3 pairs (95% CI: 20.8% to 93.9%). Of the 1 "
         "pair it flipped on, 1 went to whichever output was shown first "
-        "(100.0%, 95% CI: 2.5% to 100.0%, exact binomial p=1.0000). That "
-        "share is not clear of 50% at this many flips, so the data cannot "
-        "show that the flips have a direction. That does not mean the judge "
-        "is free of position bias. Inconsistency is its own problem and does "
-        "not become position bias without a direction. 2 judgements were "
-        "ties and are left out of the rates above."
+        "(100.0%, 95% CI: 2.5% to 100.0%, exact binomial p=1.0000). At 1 "
+        "flip no outcome can clear 50% at 95%. If it went to one position, "
+        "the exact binomial test would give p=1.0000, and it needs at least 6 "
+        "flips to reject a half. So this check could not test the direction "
+        "of the flips. That does not mean the judge is free of position bias. "
+        "Inconsistency is its own problem and does not become position bias "
+        "without a direction. 2 judgements were ties and are left out of the "
+        "rates above."
     )
 
 
@@ -1903,6 +2020,644 @@ def test_position_bias_does_not_mutate_the_frame():
 
 
 # --------------------------------------------------------------------------
+# position_bias on pairs judged more than once
+#
+# Repeats of one pair are not independent. Five pairs judged eight times
+# each used to count as forty judgements, with p below 0.0001, beside the
+# sentence "Each pair was judged once". Each pair now gives one judgement.
+# --------------------------------------------------------------------------
+
+def test_repeats_of_a_pair_are_left_out_and_counted():
+    """Five pairs, each judged eight times the same way. Five of five
+    cannot reject a half at 95%, since 2 * 0.5 ** 5 = 0.0625, however often
+    the five are repeated."""
+    once = exact_randomised_frame(5, 5)
+    r = position_bias(pd.concat([once] * 8, ignore_index=True))
+
+    assert (r.design, r.n_pairs, r.n_pairs_scored) == ("randomised", 5, 5)
+    assert (r.n_decisive, r.n_judgements, r.n_repeats) == (5, 5, 35)
+    assert r.p_value == pytest.approx(2 * 0.5 ** 5)
+    assert r.status == "too_few_to_test"
+    assert not r.has_position_effect
+    text = r.summary()
+    assert "judged once" not in text
+    assert text.startswith(
+        "This counts one judgement from each pair and reports the position-A "
+        "win rate. Position A won 100.0% of 5 judgements "
+    )
+    assert text.endswith(
+        " 35 repeat judgements of pairs already counted were left out, since "
+        "repeats of one pair are not independent."
+    )
+
+
+def test_repeating_every_judgement_changes_no_figure():
+    """The rate, the interval and the p-value are those of one judgement a
+    pair, whatever the later rows say."""
+    once = exact_randomised_frame(31, 50)
+    later = once.assign(winner=once["option_b"])
+    r = position_bias(pd.concat([once, later, later], ignore_index=True))
+    plain = position_bias(once)
+
+    assert (r.n_a_wins, r.n_decisive) == (31, 50)
+    for name in ("estimate", "ci_low", "ci_high", "p_value", "n_judgements"):
+        assert getattr(r, name) == getattr(plain, name), name
+    assert (r.n_repeats, plain.n_repeats) == (100, 0)
+    assert plain.summary().startswith("Each pair was judged once, ")
+
+
+def test_a_tie_does_not_stand_in_for_a_later_decisive_judgement():
+    """Ties are set aside first, as they are in the both-orders design. The
+    first pair is a tie and then a pick of its first output, so it counts as
+    that pick. The pick after it is a repeat. The second pair is two ties."""
+    frame = pd.DataFrame(
+        [
+            ("p0", "x", "y", None), ("p0", "x", "y", "x"),
+            ("p0", "x", "y", "y"),
+            ("p1", "u", "v", None), ("p1", "u", "v", None),
+            ("p2", "s", "t", "t"),
+        ],
+        columns=COMPARISON_COLUMNS,
+    )
+    r = position_bias(frame)
+    assert (r.n_a_wins, r.n_decisive, r.n_pairs) == (1, 2, 3)
+    assert (r.n_ties, r.n_repeats) == (3, 1)
+    # The count the summary prints the rate over, with the ties it names.
+    assert r.n_judgements == r.n_decisive + r.n_ties == 5
+    assert r.n_judgements + r.n_repeats == len(frame)
+    text = r.summary()
+    assert "of 2 judgements" in text
+    assert "judged once" not in text
+    assert text.endswith(
+        " 1 repeat judgement of a pair already counted was left out, since "
+        "repeats of one pair are not independent. 3 judgements were ties and "
+        "are left out of the rates above."
+    )
+
+
+def test_one_tie_beside_a_decisive_judgement_is_not_called_judged_once():
+    """Two rows for one pair and no repeat, since one of them is a tie."""
+    frame = pd.DataFrame(
+        [("p0", "x", "y", None), ("p0", "x", "y", "x"), ("p1", "u", "v", "u")],
+        columns=COMPARISON_COLUMNS,
+    )
+    r = position_bias(frame)
+    assert (r.n_pairs, r.n_judgements, r.n_repeats) == (2, 3, 0)
+    assert "judged once" not in r.summary()
+
+
+def test_the_both_orders_summary_counts_the_repeats_it_left_out():
+    """One pair judged three times in one order and once in the other, and
+    one pair run once each way. The couple is the first x/y and the y/x, so
+    two decisive judgements of the first pair go unused. Nothing said so."""
+    frame = pd.DataFrame(
+        [
+            ("p0", "x", "y", "x"), ("p0", "x", "y", "x"),
+            ("p0", "x", "y", "y"), ("p0", "y", "x", "x"),
+            ("p1", "u", "v", "u"), ("p1", "v", "u", "u"),
+        ],
+        columns=COMPARISON_COLUMNS,
+    )
+    r = position_bias(frame)
+    assert (r.design, r.n_pairs_scored) == ("both_orders", 2)
+    assert (r.n_judgements, r.n_repeats) == (4, 2)
+    assert (
+        " 2 repeat judgements of pairs already counted were left out, since "
+        "repeats of one pair are not independent."
+    ) in r.summary()
+
+
+def test_repeats_do_not_raise_the_false_alarm_rate():
+    """12 pairs and a judge with no position effect, each judgement copied
+    eight times. Seed 4021, 400 frames. The exact test at 12 judgements
+    rejects at 0 to 2 and 10 to 12, which has probability 0.0386, and 3.29
+    standard errors of that in 400 frames is 0.0317. Counting the copies
+    rejected in more than a third of frames."""
+    from scipy import stats as sp_stats
+
+    nominal = 2 * sp_stats.binom.cdf(2, 12, 0.5)
+    assert nominal == pytest.approx(0.0386, abs=5e-5)
+    rng = np.random.default_rng(4021)
+    fired = 0
+    for _ in range(400):
+        once = randomised_frame(12, 0.5, rng)
+        r = position_bias(pd.concat([once] * 8, ignore_index=True))
+        fired += r.has_position_effect
+    assert fired / 400 <= nominal + 3.29 * math.sqrt(
+        nominal * (1 - nominal) / 400
+    )
+
+
+def test_a_position_result_built_without_the_repeat_count_reads_as_before():
+    """n_repeats defaults to 0, so a result built by hand with the older
+    fields keeps the summary it had."""
+    fields = dataclasses.asdict(position_bias(exact_randomised_frame(31, 50)))
+    plain = PositionBias(**fields)
+    del fields["n_repeats"]
+    assert PositionBias(**fields).summary() == plain.summary()
+    assert PositionBias(**fields).n_repeats == 0
+
+
+# --------------------------------------------------------------------------
+# position_bias, one pair_id for each pair of outputs
+#
+# A prompt id over three pairings was read as one pair judged six times, so
+# 120 of 180 judgements went unread and the summary said the judge never
+# flipped.
+# --------------------------------------------------------------------------
+
+def three_systems_by_prompt(pair_id):
+    """30 prompts, three systems, every pairing judged in both orders. The
+    judge keeps its verdict on A against B and takes the first answer shown
+    on the other two pairings."""
+    rows = []
+    for q in range(30):
+        for one, two in (("A", "B"), ("A", "C"), ("B", "C")):
+            steady = (one, two) == ("A", "B")
+            rows.append((pair_id(q, one, two), one, two, one))
+            rows.append((pair_id(q, one, two), two, one,
+                         one if steady else two))
+    return pd.DataFrame(rows, columns=COMPARISON_COLUMNS)
+
+
+def test_a_pair_id_over_several_pairings_is_refused_by_name():
+    with pytest.raises(ValueError) as refused:
+        position_bias(three_systems_by_prompt(lambda q, one, two: f"q{q}"))
+    message = str(refused.value)
+    assert message.startswith(
+        "pair_id must stand for one pair of outputs, and 30 of 30 ids cover "
+        "more than one. Pair 'q0' holds 'A' against 'B' and 'A' against 'C'."
+    )
+    assert "Give each pairing its own id" in message
+
+
+def test_one_id_for_each_pairing_reads_every_judgement():
+    r = position_bias(
+        three_systems_by_prompt(lambda q, one, two: f"q{q}-{one}-{two}")
+    )
+    assert (r.n_pairs, r.n_pairs_scored, r.n_judgements) == (90, 90, 180)
+    assert (r.n_decisive, r.n_a_wins) == (60, 60)
+    assert r.has_position_effect
+
+
+def test_one_pair_id_over_two_pairings_among_many_is_found():
+    """One bad id in 40, in the randomised design, with a tie on the second
+    pairing. The tie is still a row for another pair of outputs."""
+    frame = randomised_frame(40, 0.5, np.random.default_rng(90))
+    frame = pd.concat([frame, pd.DataFrame(
+        [("p7", "p7y", "other", None)], columns=COMPARISON_COLUMNS
+    )], ignore_index=True)
+    with pytest.raises(ValueError, match=re.escape(
+        "and 1 of 40 ids covers more than one. Pair 'p7' holds 'p7x' against "
+        "'p7y' and 'p7y' against 'other'."
+    )):
+        position_bias(frame)
+
+
+def test_a_pair_id_over_pairings_of_long_answers_quotes_them_briefly():
+    """The options can be the answers themselves. The refusal quotes four
+    of them, so each is cut to 40 characters, as the other refusals that
+    quote the caller's data are."""
+    answers = [f"Answer {i} from the ward log. " + "more text " * 300
+               for i in range(3)]
+    frame = pd.DataFrame(
+        [("q0", answers[0], answers[1], answers[0]),
+         ("q0", answers[0], answers[2], answers[2])],
+        columns=COMPARISON_COLUMNS,
+    )
+    with pytest.raises(ValueError) as refused:
+        position_bias(frame)
+    message = str(refused.value)
+    assert message.startswith("pair_id must stand for one pair of outputs")
+    assert "more text more text more text" not in message
+    assert message.count("Answer 0 from the ward log") == 2
+    assert len(message) < 500
+
+
+def test_a_winner_not_on_offer_quotes_long_answers_briefly():
+    """The winner and both options can be whole answers of 3,000 characters.
+    The refusal quotes each cut to 40 characters, the last three of them
+    dots, as the pair_id refusal does."""
+    answers = [f"Answer {i} from the ward log. " + "more text " * 300
+               for i in range(3)]
+    frame = pd.DataFrame(
+        [("q0", answers[0], answers[1], answers[2])],
+        columns=COMPARISON_COLUMNS,
+    )
+    with pytest.raises(ValueError) as refused:
+        position_bias(frame)
+    cut = [answer[:37] + "..." for answer in answers]
+    assert cut[2] == "Answer 2 from the ward log. more text..."
+    assert str(refused.value) == (
+        f"comparisons has a winner that was not on offer: pair 'q0' names "
+        f"{cut[2]!r}, which is neither {cut[0]!r} nor {cut[1]!r}. Leave "
+        f"winner empty to record a tie."
+    )
+
+
+# --------------------------------------------------------------------------
+# Two outputs that read the same once cut are shown where they differ. A
+# winner that is a near copy of an option is the likeliest cause of the
+# refusal, and cut to 40 characters the two printed the same.
+# --------------------------------------------------------------------------
+
+NEAR_COPY = "The patient should take 5 mg of drug X twice a day with food.\n"
+OTHER_ANSWER = "The patient should stop drug X at once and see a doctor today."
+
+
+def test_a_winner_that_drops_the_last_character_of_an_option_is_told_apart():
+    """The winner is option_a without its closing newline. Cut to 40
+    characters, both read 'The patient should take 5 mg of drug ...'. They
+    first differ at index 61, so each is shown again from index 44, 17
+    characters before it, after dots for the part left out."""
+    frame = pd.DataFrame(
+        [("q0", NEAR_COPY, OTHER_ANSWER, NEAR_COPY.strip()),
+         ("q1", OTHER_ANSWER, NEAR_COPY, NEAR_COPY)],
+        columns=COMPARISON_COLUMNS,
+    )
+    with pytest.raises(ValueError) as refused:
+        position_bias(frame)
+    assert str(refused.value) == (
+        "comparisons has a winner that was not on offer: pair 'q0' names "
+        "'The patient should take 5 mg of drug ... a day with food.', which "
+        "is neither 'The patient should take 5 mg of drug ... a day with "
+        "food.\\n' nor 'The patient should stop drug X at onc...'. Leave "
+        "winner empty to record a tie."
+    )
+
+
+def test_a_winner_and_an_option_that_part_just_past_the_cut_are_shown_whole():
+    """They share their first 37 characters and differ in the last four.
+    Shown again from where the cut ended, each of 41 characters is whole."""
+    winner, offered = "x" * 37 + "AAAA", "x" * 37 + "CCCC"
+    frame = pd.DataFrame(
+        [("q0", offered, "y" * 50, winner)], columns=COMPARISON_COLUMNS,
+    )
+    with pytest.raises(ValueError) as refused:
+        position_bias(frame)
+    assert str(refused.value) == (
+        f"comparisons has a winner that was not on offer: pair 'q0' names "
+        f"'{'x' * 37}AAAA', which is neither '{'x' * 37}CCCC' nor "
+        f"'{'y' * 37}...'. Leave winner empty to record a tie."
+    )
+
+
+@pytest.mark.parametrize("shared, shown", [
+    (57, lambda text: text),
+    (58, lambda text: text[:37] + "..." + text[41:]),
+], ids=["gap-of-three-is-shown", "gap-of-four-is-dots"])
+def test_a_gap_of_three_characters_is_shown_and_four_become_dots(
+    shared, shown
+):
+    """The winner and option_a share their first ``shared`` characters and
+    end in four that differ. The second part starts 17 before the first
+    difference. At 57 that is index 40, and dots would stand for the three
+    characters from 37 to 40, so they are shown and each answer reads whole.
+    At 58 it is index 41, and the four characters from 37 to 41 become
+    dots."""
+    winner, offered = "x" * shared + "AAAA", "x" * shared + "CCCC"
+    frame = pd.DataFrame(
+        [("q0", offered, "y" * 50, winner)], columns=COMPARISON_COLUMNS,
+    )
+    with pytest.raises(ValueError) as refused:
+        position_bias(frame)
+    assert str(refused.value) == (
+        f"comparisons has a winner that was not on offer: pair 'q0' names "
+        f"{shown(winner)!r}, which is neither {shown(offered)!r} nor "
+        f"'{'y' * 37}...'. Leave winner empty to record a tie."
+    )
+
+
+def test_long_answers_that_part_deep_inside_are_shown_where_they_part():
+    """Answers of 3,026 characters. The winner is option_a with the space
+    at index 1,500 changed to X. Each of the two is shown as its first 37
+    characters, dots, 37 characters from index 1,483, which is 17 before
+    the change, and dots. option_b reads differently once cut, so it is cut
+    as usual."""
+    base = "Answer from the ward log. " + "more text " * 300
+    assert (len(base), base[1500]) == (3026, " ")
+    winner = base[:1500] + "X" + base[1501:]
+    other = "Another answer entirely. " + "more text " * 300
+    frame = pd.DataFrame(
+        [("q0", base, other, winner)], columns=COMPARISON_COLUMNS,
+    )
+    with pytest.raises(ValueError) as refused:
+        position_bias(frame)
+
+    def shown(text):
+        return text[:37] + "..." + text[1483:1520] + "..."
+
+    message = str(refused.value)
+    assert message == (
+        f"comparisons has a winner that was not on offer: pair 'q0' names "
+        f"{shown(winner)!r}, which is neither {shown(base)!r} nor "
+        f"{other[:37] + '...'!r}. Leave winner empty to record a tie."
+    )
+    assert "X" in shown(winner) and shown(winner) != shown(base)
+    assert len(message) < 400
+
+
+def test_a_pair_id_over_near_copies_shows_the_two_pairs_apart():
+    """Two rows under one id offer answers that differ only in their last
+    words, food against water. Cut to 40 characters the two pairs printed
+    the same. They first differ at index 56, and 17 before that is index
+    39. Dots there would stand for only two characters, so each answer is
+    shown on from index 37, where its cut ended, which shows it whole."""
+    water = "The patient should take 5 mg of drug X twice a day with water."
+    frame = pd.DataFrame(
+        [("q0", NEAR_COPY, OTHER_ANSWER, NEAR_COPY),
+         ("q0", water, OTHER_ANSWER, water)],
+        columns=COMPARISON_COLUMNS,
+    )
+    with pytest.raises(ValueError) as refused:
+        position_bias(frame)
+    assert str(refused.value) == (
+        "pair_id must stand for one pair of outputs, and 1 of 1 id covers "
+        "more than one. Pair 'q0' holds 'The patient should take 5 mg of "
+        "drug X twice a day with food.\\n' against 'The patient should stop "
+        "drug X at onc...' and 'The patient should take 5 mg of drug X twice "
+        "a day with water.' against 'The patient should stop drug X at "
+        "onc...'. Rows that share a pair_id are read as repeats of one pair. "
+        "Give each pairing its own id, such as the prompt id joined to the "
+        "two option names."
+    )
+
+
+def test_picks_that_differ_only_at_the_end_are_shown_apart():
+    """Three answer texts passed as picks, alike up to their last word. Cut
+    to 40 characters the three examples printed the same."""
+    stem = "The patient was seen on the ward and said " + "more " * 40
+    picks = [stem + word for word in ("yes", "no", "maybe")]
+    with pytest.raises(ValueError) as refused:
+        length_bias(picks, np.ones((3, 2)))
+    start = len(stem) - 17
+    shown = [repr(p[:37] + "..." + p[start:]) for p in picks]
+    assert len(set(shown)) == 3
+    assert str(refused.value).endswith(
+        f"Got 3 distinct values, {shown[0]}, {shown[1]} and {shown[2]}."
+    )
+
+
+def test_an_output_against_itself_quotes_a_long_pair_id_briefly():
+    answer = "Answer 0 from the ward log. " + "more text " * 300
+    frame = pd.DataFrame(
+        [(answer, "A", "A", "A")], columns=COMPARISON_COLUMNS,
+    )
+    with pytest.raises(ValueError) as refused:
+        position_bias(frame)
+    assert str(refused.value) == (
+        "comparisons pits an output against itself on pair 'Answer 0 from "
+        "the ward log. more text...', where both sides are the same output. "
+        "There is no position to measure on a pair like that."
+    )
+
+
+def _near_copies(rng):
+    """Two to four strings that share long stretches, and sometimes a
+    repeat of the first."""
+    pieces = np.array(["a", "b", "more text ", "\n"])
+    stem = "".join(rng.choice(pieces, size=int(rng.integers(0, 60))))
+    values = [
+        stem + "".join(rng.choice(pieces, size=int(rng.integers(0, 40))))
+        for _ in range(int(rng.integers(2, 5)))
+    ]
+    if rng.random() < 0.3:
+        values.append(values[0])
+    return values
+
+
+def test_values_quoted_side_by_side_never_read_the_same():
+    """Brute force over 3,000 seeded sets of values built to share long
+    stretches, from two letters, a newline and a repeated phrase, plus four
+    answers in two near-copy pairs that part at the same depth. Two
+    different values are never quoted the same and equal ones always are.
+    A value no other one reads like once cut keeps its cut quote. Each
+    quote holds at most 40 characters for every distinct value beside it,
+    the first cut and then one more part each time a group splits."""
+    import ast
+    from itertools import combinations
+
+    from evalaudit import judge as judge_module
+
+    rng = np.random.default_rng(7)
+    stem, middle = "s" * 50, "more text " * 20
+    cases = [_near_copies(rng) for _ in range(3000)] + [[
+        stem + "A" + middle + "1", stem + "B" + middle + "1",
+        stem + "A" + middle + "2", stem + "B" + middle + "2",
+    ]]
+    for values in cases:
+        quoted = judge_module._quoted_apart(values)
+        cut = [judge_module._quoted(v) for v in values]
+        for i, j in combinations(range(len(values)), 2):
+            assert (quoted[i] == quoted[j]) == (values[i] == values[j]), (
+                values, quoted)
+        distinct = len(set(values))
+        for i, value in enumerate(values):
+            if {v for v, c in zip(values, cut) if c == cut[i]} == {value}:
+                assert quoted[i] == cut[i]
+            assert len(ast.literal_eval(quoted[i])) <= 40 * distinct
+
+
+def test_the_same_pair_in_either_order_is_one_pair_of_outputs():
+    """Numbers equal in value are one output, so 1 and 1.0 do not make a
+    second pair."""
+    frame = pd.DataFrame(
+        [(1, 1, 2, 1), (1, 2.0, 1.0, 1.0), (2, 2, 3, 2)],
+        columns=COMPARISON_COLUMNS,
+    ).astype(object)
+    assert position_bias(frame).n_pairs == 2
+
+
+# --------------------------------------------------------------------------
+# position_bias refuses ids that mix strings with other types, as
+# rater_agreement does. 40 pairs run both ways, with int ids in one file and
+# str ids in the other, read as 80 pairs judged once.
+# --------------------------------------------------------------------------
+
+def test_a_pair_id_column_of_two_types_is_refused():
+    frame = both_orders_frame(40, 0.4, np.random.default_rng(91),
+                              first_share=0.5)
+    number = [int(p[1:]) for p in frame["pair_id"]]
+    ids = [str(n) if i % 2 else n for i, n in enumerate(number)]
+    with pytest.raises(ValueError, match=re.escape(
+        "pair_id must not mix strings with other types, got '0' (str) and 0 "
+        "(int). Convert"
+    )):
+        position_bias(frame.assign(pair_id=pd.Series(ids, dtype=object)))
+    assert position_bias(frame.assign(pair_id=number)).n_pairs == 40
+    assert position_bias(
+        frame.assign(pair_id=[str(n) for n in number])
+    ).n_pairs == 40
+
+
+@pytest.mark.parametrize("rows", [
+    # Within one column.
+    [("p0", 7, 8, 7), ("p1", "7", "8", "8")],
+    # One column of numbers and one of text.
+    [("p0", 7, "8", 7), ("p1", 9, "7", "7")],
+], ids=["within-a-column", "across-the-two"])
+def test_options_of_two_types_are_refused_across_both_columns(rows):
+    frame = pd.DataFrame(rows, columns=COMPARISON_COLUMNS).astype(object)
+    with pytest.raises(ValueError, match=re.escape(
+        "option_a and option_b must not mix strings with other types, got "
+    )):
+        position_bias(frame)
+
+
+@pytest.mark.parametrize("rows, text, other", [
+    ([("p0", 7, 8, 7), ("p1", "7", "8", "8")], "'7'", "7"),
+    ([("p0", 7, "8", 7), ("p1", 9, "7", "7")], "'8'", "7"),
+], ids=["within-a-column", "across-the-two"])
+def test_options_of_two_types_are_refused_in_words_that_fit_outputs(
+    rows, text, other
+):
+    """The options name outputs, so the refusal ends on outputs and does
+    not call them ids. It quotes the first text and the first number in
+    option_a and then option_b."""
+    frame = pd.DataFrame(rows, columns=COMPARISON_COLUMNS).astype(object)
+    with pytest.raises(ValueError) as refused:
+        position_bias(frame)
+    assert str(refused.value) == (
+        f"option_a and option_b must not mix strings with other types, got "
+        f"{text} (str) and {other} (int). Convert both columns and the "
+        f"winner column to one type, so that the same output cannot end up "
+        f"as two different ones."
+    )
+
+
+def test_options_of_two_types_quote_a_long_answer_briefly():
+    """A whole answer beside the int 7 put 3,028 characters into the
+    refusal. It is cut to 40, as the other refusals cut what they quote."""
+    answers = [f"Answer {i} from the ward log. " + "more text " * 300
+               for i in range(2)]
+    frame = pd.DataFrame(
+        [("q0", answers[0], 7, 7), ("q1", answers[1], answers[0], answers[0])],
+        columns=COMPARISON_COLUMNS,
+    ).astype(object)
+    with pytest.raises(ValueError) as refused:
+        position_bias(frame)
+    assert str(refused.value) == (
+        "option_a and option_b must not mix strings with other types, got "
+        "'Answer 0 from the ward log. more text...' (str) and 7 (int). "
+        "Convert both columns and the winner column to one type, so that "
+        "the same output cannot end up as two different ones."
+    )
+
+
+def test_options_of_two_types_quote_a_long_bytes_answer_briefly():
+    """An answer of 3,528 bytes beside text answers. The bytes value is not
+    a string, and it is cut to 40 characters as it prints, the last three
+    of them dots, so the message stays short."""
+    answer = b"Answer 0 from the ward log. " + b"more text " * 350
+    assert len(answer) == 3528
+    frame = pd.DataFrame(
+        [("q0", "Answer 1", answer, "Answer 1"),
+         ("q1", "Answer 2", "Answer 3", "Answer 3")],
+        columns=COMPARISON_COLUMNS,
+    ).astype(object)
+    with pytest.raises(ValueError) as refused:
+        position_bias(frame)
+    message = str(refused.value)
+    assert message == (
+        "option_a and option_b must not mix strings with other types, got "
+        "'Answer 1' (str) and b'Answer 0 from the ward log. more te... "
+        "(bytes). Convert both columns and the winner column to one type, so "
+        "that the same output cannot end up as two different ones."
+    )
+    assert "more text more text" not in message
+    assert len(message) < 300
+
+
+def test_pair_ids_of_two_types_quote_a_long_tuple_briefly():
+    """A pair_id that is a tuple of 300 numbers, beside text ids. The tuple
+    prints as about 1,400 characters and is cut to 40."""
+    pair_id = tuple(range(300))
+    assert len(repr(pair_id)) > 1000
+    frame = pd.DataFrame(
+        [(pair_id, "A1", "B1", "A1"), ("q1", "A2", "B2", "B2")],
+        columns=COMPARISON_COLUMNS,
+    ).astype(object)
+    with pytest.raises(ValueError) as refused:
+        position_bias(frame)
+    message = str(refused.value)
+    assert message == (
+        "pair_id must not mix strings with other types, got 'q1' (str) and "
+        "(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11... (tuple). Convert the column "
+        "to one type, so that the same id cannot end up as two different "
+        "ones."
+    )
+    assert "299" not in message
+    assert len(message) < 250
+
+
+# --------------------------------------------------------------------------
+# 0.7.0, round five. A value that is not a string is cut as it prints, so
+# it can end in the three dots of the cut. A refusal that put such a value
+# last in a sentence added its own full stop and printed four dots, as in
+# "nor (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1.... Leave winner empty". The
+# dots of the cut now end the sentence. A value that is not cut keeps the
+# full stop.
+# --------------------------------------------------------------------------
+
+def _as_cut(value):
+    """A value that is not a string as a refusal quotes it, worked out here
+    from its repr. Longer than 42 characters, it is cut to its first 37 and
+    three dots."""
+    text = repr(value)
+    return text if len(text) <= 42 else text[:37] + "..."
+
+
+_LONG_TUPLES = (tuple(range(100)), tuple(range(1, 101)), tuple(range(2, 102)))
+_LONG_BYTES = (b"a" * 100, b"b" * 100, b"c" * 100)
+
+
+@pytest.mark.parametrize("a, b, w, closing", [
+    (*_LONG_TUPLES, ""), (*_LONG_BYTES, ""), (1, 2, 3, "."),
+    ((0, 1), (1, 2), (2, 3), "."),
+], ids=["long-tuples", "long-bytes", "ints", "short-tuples"])
+def test_a_winner_not_on_offer_ends_on_the_dots_of_a_cut_value(
+    a, b, w, closing
+):
+    frame = pd.DataFrame({
+        "pair_id": [0, 1], "option_a": [a, a], "option_b": [b, b],
+        "winner": [w, a],
+    })
+    with pytest.raises(ValueError) as refused:
+        position_bias(frame)
+    message = str(refused.value)
+    assert message == (
+        f"comparisons has a winner that was not on offer: pair 0 names "
+        f"{_as_cut(w)}, which is neither {_as_cut(a)} nor "
+        f"{_as_cut(b)}{closing} Leave winner empty to record a tie."
+    )
+    assert "...." not in message
+    assert message.count(".. Leave") == (0 if closing else 1)
+
+
+@pytest.mark.parametrize("a, b, w, closing", [
+    (*_LONG_TUPLES, ""), (*_LONG_BYTES, ""), (1, 2, 3, "."),
+], ids=["long-tuples", "long-bytes", "ints"])
+def test_a_pair_id_over_two_pairs_ends_on_the_dots_of_a_cut_value(
+    a, b, w, closing
+):
+    frame = pd.DataFrame({
+        "pair_id": [0, 0], "option_a": [a, a], "option_b": [b, w],
+        "winner": [a, a],
+    })
+    with pytest.raises(ValueError) as refused:
+        position_bias(frame)
+    message = str(refused.value)
+    assert message == (
+        f"pair_id must stand for one pair of outputs, and 1 of 1 id covers "
+        f"more than one. Pair 0 holds {_as_cut(a)} against {_as_cut(b)} and "
+        f"{_as_cut(a)} against {_as_cut(w)}{closing} Rows that share a "
+        f"pair_id are read as repeats of one pair. Give each pairing its own "
+        f"id, such as the prompt id joined to the two option names."
+    )
+    assert "...." not in message
+
+
+# --------------------------------------------------------------------------
 # length_bias, the preference model
 # --------------------------------------------------------------------------
 
@@ -1957,8 +2712,10 @@ def test_a_judge_indifferent_to_length_reports_no_effect():
     """
     rng = np.random.default_rng(73)
     n = 3000
+    # Centred at 1000 so no length is negative. The fit reads differences
+    # only, so the centre changes no figure.
     lengths = np.column_stack([
-        rng.normal(400, 150, n), rng.normal(400, 150, n)
+        rng.normal(1000, 150, n), rng.normal(1000, 150, n)
     ])
     judge = rng.integers(0, 2, n)
 
@@ -2235,6 +2992,282 @@ def test_a_judge_that_never_disagrees_leaves_the_second_model_empty():
 
 
 # --------------------------------------------------------------------------
+# length_bias, the profile likelihood interval
+#
+# The Wald interval widened faster than the slope grew as the picks neared a
+# clean split, so a judge that took the longer answer on 39 of 40 pairs had
+# p = 0.12 and one that took it on all 40 was flagged. The interval and the
+# p-value now come from the likelihood ratio.
+# --------------------------------------------------------------------------
+
+def length_pairs(difference):
+    """Lengths around 1000 with these differences, A minus B."""
+    d = np.asarray(difference, dtype=float)
+    return np.column_stack([1000 + np.maximum(d, 0), 1000 + np.maximum(-d, 0)])
+
+
+def forty_gaps():
+    """Gaps of 10 to 200 characters, each once with A longer and once with
+    B longer."""
+    return np.array([g * s for g in range(10, 210, 10) for s in (1, -1)])
+
+
+def one_contrary_pick(gap):
+    """The longer answer on every pair of forty_gaps except one."""
+    d = forty_gaps()
+    picks = (d > 0).astype(int)
+    picks[list(d).index(gap)] = 0
+    return picks, d
+
+
+def test_one_contrary_pick_at_a_small_gap_does_not_hide_the_association():
+    """39 of 40, with the miss at a gap of 20 characters."""
+    picks, d = one_contrary_pick(20)
+    r = length_bias(picks, length_pairs(d))
+
+    slope, lo, hi, p = profile_reference(d, picks)
+    assert p < 1e-11
+    assert r.status == STATUS_FITTED
+    assert r.coefficient == pytest.approx(slope, rel=1e-5)
+    assert r.ci_low == pytest.approx(lo, rel=1e-5)
+    assert r.ci_high == pytest.approx(hi, rel=1e-5)
+    assert r.p_value == pytest.approx(p, rel=1e-3)
+    assert r.ci_low > 0
+    text = r.summary()
+    assert "It picked the longer answer on 97.5% of pairs." in text
+    assert "cannot show that length moved the judge" not in text
+
+
+@pytest.mark.parametrize("side", [1, -1], ids=["longer", "shorter"])
+def test_a_contrary_pick_at_any_gap_leaves_the_association_showing(side):
+    """A miss at the smallest gap still splits the pairs in two, with the
+    cut a little above zero, and a miss at any other has a slope. Every one
+    shows the association, and it points the way the judge picked. The wider
+    the gap the judge missed, the weaker the evidence, so the p-value rises
+    with it."""
+    previous = 0.0
+    for gap in range(10, 210, 10):
+        picks, d = one_contrary_pick(gap)
+        if side < 0:
+            picks = 1 - picks
+        r = length_bias(picks, length_pairs(d))
+        if gap == 10:
+            assert r.status == STATUS_COMPLETE_SEPARATION
+            assert r.separation_direction == side
+            continue
+        assert r.status == STATUS_FITTED, gap
+        assert side * r.coefficient > 0, gap
+        assert min(side * r.ci_low, side * r.ci_high) > 0, gap
+        assert previous < r.p_value < 1e-8, gap
+        previous = r.p_value
+
+
+@pytest.mark.parametrize("confidence", [0.5, 0.8, 0.95, 0.99, 0.999])
+def test_the_length_bounds_are_the_profile_likelihood_bounds(confidence):
+    """20 datasets of 8 to 80 pairs against a direct search of the log
+    likelihood, on normal gaps and on heavy-tailed ones."""
+    rng = np.random.default_rng(4040)
+    checked = 0
+    while checked < 20:
+        n = int(rng.integers(8, 81))
+        d = rng.normal(0, 120, n)
+        if checked % 2:
+            d = np.round(rng.lognormal(4, 1, n)) * rng.choice([-1, 1], n)
+        picks = (rng.random(n) < logistic(0.3 + 0.006 * d)).astype(int)
+        if len(set(picks)) < 2 or splits_at_all(d, picks):
+            continue
+        checked += 1
+        r = length_bias(picks, length_pairs(d), confidence=confidence)
+        slope, lo, hi, p = profile_reference(d, picks, confidence)
+        sd = float(np.std(d))
+        assert r.coefficient * sd == pytest.approx(slope * sd, abs=1e-6)
+        assert r.ci_low * sd == pytest.approx(lo * sd, rel=1e-6, abs=1e-6)
+        assert r.ci_high * sd == pytest.approx(hi * sd, rel=1e-6, abs=1e-6)
+        assert r.p_value == pytest.approx(p, rel=1e-6, abs=1e-12)
+
+
+def splits_at_all(x, y):
+    """Complete or quasi-complete separation, from the definition."""
+    x, y = np.asarray(x, float), np.asarray(y)
+    zeros, ones = x[y == 0], x[y == 1]
+    return bool(zeros.max() <= ones.min() or ones.max() <= zeros.min())
+
+
+def test_the_length_interval_and_p_value_agree_about_zero_at_every_level():
+    """The interval leaves out zero exactly when the p-value is below
+    1 - confidence, in both fits. The levels include ones a hair either side
+    of each p-value."""
+    rng = np.random.default_rng(4041)
+    checked = 0
+    for _ in range(60):
+        n = int(rng.integers(6, 50))
+        d = np.round(rng.normal(0, 60, n))
+        judge = (rng.random(n) < logistic(rng.normal(0, 0.02) * d)).astype(int)
+        human = (rng.random(n) < 0.5).astype(int)
+        first = length_bias(judge, length_pairs(d), human_preferences=human)
+        levels = [0.01, 0.2, 0.5, 0.9, 0.95, 0.99, 0.999]
+        for p in (first.p_value, first.disagreement_p_value):
+            levels += [
+                level for level in (1 - p * (1 + 1e-9), 1 - p * (1 - 1e-9))
+                if 0 < level < 1
+            ]
+        for level in levels:
+            r = length_bias(judge, length_pairs(d), human_preferences=human,
+                            confidence=level)
+            for low, slope, high, p in (
+                (r.ci_low, r.coefficient, r.ci_high, r.p_value),
+                (r.disagreement_ci_low, r.disagreement_coefficient,
+                 r.disagreement_ci_high, r.disagreement_p_value),
+            ):
+                if np.isnan(slope):
+                    continue
+                checked += 1
+                assert low < slope < high
+                clear = not low <= 0 <= high
+                assert clear is bool(p < 1 - level), (p, level)
+    assert checked > 500
+
+
+def test_the_length_bounds_are_finite_whenever_the_outcomes_overlap():
+    """A finite maximum exists exactly when the two outcomes overlap along
+    the length difference. 400 overlapping datasets with heavy tails, one
+    far outlier or two nearly equal gaps. Newton from a flat start, as it
+    ran before, gave up on about a quarter of data like these."""
+    import warnings
+
+    rng = np.random.default_rng(4042)
+    fitted = 0
+    while fitted < 400:
+        n = int(rng.integers(4, 60))
+        kind = fitted % 4
+        if kind == 0:
+            d = rng.lognormal(4, rng.uniform(1, 5), n) * rng.choice([-1, 1], n)
+        elif kind == 1:
+            d = np.round(rng.normal(0, 200, n))
+            d[0] = 1e7
+        elif kind == 2:
+            d = rng.normal(0, 200, n)
+            d[1] = d[0] + 1e-6
+        else:
+            d = np.round(rng.normal(0, 3, n))
+        # The longer answer on every pair, with the two pairs at one cut
+        # swapped. That is as near a clean split as an overlap gets.
+        order = np.argsort(d, kind="stable")
+        cut = int(rng.integers(1, n))
+        picks = np.zeros(n, dtype=int)
+        picks[order[cut:]] = 1
+        picks[order[cut - 1]], picks[order[cut]] = 1, 0
+        if len(set(picks)) < 2 or np.ptp(d) == 0 or splits_at_all(d, picks):
+            continue
+        fitted += 1
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            r = length_bias(picks, length_pairs(d))
+            assert isinstance(r.summary(), str)
+        assert r.status == STATUS_FITTED, (kind, d, picks)
+        assert np.isfinite([r.ci_low, r.coefficient, r.ci_high, r.p_value]).all()
+        assert r.ci_low < r.coefficient < r.ci_high
+        assert (not r.ci_low <= 0 <= r.ci_high) is (r.p_value < 0.05)
+
+
+def test_the_length_interval_mirrors_when_the_picks_are_swapped():
+    picks, d = one_contrary_pick(60)
+    r = length_bias(picks, length_pairs(d))
+    mirror = length_bias(1 - picks, length_pairs(d))
+    assert mirror.coefficient == pytest.approx(-r.coefficient, rel=1e-9)
+    assert mirror.ci_low == pytest.approx(-r.ci_high, rel=1e-9)
+    assert mirror.ci_high == pytest.approx(-r.ci_low, rel=1e-9)
+    assert mirror.p_value == pytest.approx(r.p_value, rel=1e-6)
+
+
+def test_an_odds_ratio_past_a_million_is_not_printed_digit_by_digit():
+    """The slope on 39 of 40 gives an odds ratio of about 1.4 million per
+    SD and an upper bound past 1e20. Printing the digits would say more than
+    the data do. The fields keep the figures."""
+    picks, d = one_contrary_pick(20)
+    r = length_bias(picks, length_pairs(d))
+    assert r.odds_ratio_per_sd > 1e6
+    low = math.exp(r.ci_low * r.sd_difference)
+    assert (
+        f"by over 1000000 (95% CI: {low:.2f} to over 1000000, p<0.0001, 40 "
+        f"pairs)"
+    ) in r.summary()
+    mirror = length_bias(1 - picks, length_pairs(d))
+    assert (
+        f"by under 0.000001 (95% CI: under 0.000001 to {1 / low:.2f}, "
+        f"p<0.0001, 40 pairs)"
+    ) in mirror.summary()
+
+
+def test_a_judge_that_favours_length_at_every_gap_can_be_missed_and_says_so():
+    """The fit reads the size of the gap. Here the judge takes the longer
+    answer on 7 of 10 pairs at every gap, in a fixed pattern, over gaps of 1
+    to 10,000 characters. The sign test on 70 of 100 has p below 0.0001 and
+    the fit shows nothing, so the summary gives the share and says what the
+    fit can miss."""
+    from scipy import stats as sp_stats
+
+    gap = np.round(np.geomspace(1, 10000, 50)).astype(int)
+    d = np.concatenate([gap, -gap])
+    longer = ~np.isin(np.arange(100) % 10, (2, 5, 8))
+    picks = np.where(longer, d > 0, d < 0).astype(int)
+    assert sp_stats.binomtest(int(longer.sum()), 100).pvalue < 1e-4
+
+    r = length_bias(picks, length_pairs(d))
+
+    assert r.longer_rate == pytest.approx(0.70)
+    assert profile_reference(d, picks)[3] > 0.05
+    assert r.ci_low < 0 < r.ci_high
+    assert (
+        "It picked the longer answer on 70.0% of pairs. The interval includes "
+        "an odds ratio of 1, so the data cannot show that length moved the "
+        "judge. That does not mean length plays no part in its choices. The "
+        "model reads the size of the gap, so it can miss a judge that favours "
+        "the longer answer as often at a small gap as at a large one. The "
+        "share of longer picks above is the figure to read for that."
+    ) in r.summary()
+
+
+def test_the_length_docstring_quotes_the_length_study():
+    """The coverage, false alarm and missed-judge figures in the docstring
+    are the ones the study recorded, rounded to one decimal. The docstring
+    names the method, says why the Wald figures went, and says what the fit
+    can miss."""
+    study = (
+        Path(__file__).resolve().parents[1] / "examples"
+        / "length_bias_study.py"
+    ).read_text(encoding="utf-8")
+    doc = " ".join(length_bias.__doc__.split())
+    rows = re.findall(
+        r"^ +(\d+) +([\d.]+)% +([\d.]+)% +([\d.]+)%$", study, re.M
+    )
+    assert [row[0] for row in rows] == ["10", "20", "40", "100", "200"]
+    cover = [f"{float(row[1]):.1f}%" for row in rows]
+    alarm = [f"{float(row[3]):.1f}%" for row in rows]
+    assert (
+        f"covered the slope on {cover[0]} of the fitted datasets at 10 "
+        f"pairs, {cover[1]} at 20, {cover[2]} at 40, {cover[3]} at 100 and "
+        f"{cover[4]} at 200"
+    ) in doc
+    assert alarm[3] == alarm[4]
+    assert (
+        f"on {alarm[0]} of datasets at 10 pairs, {alarm[1]} at 20, "
+        f"{alarm[2]} at 40, and {alarm[3]} at 100 and at 200"
+    ) in doc
+    missed = re.findall(r"^    (?:normal|log-normal).*? +([\d.]+)% +[\d.]+%$",
+                        study, re.M)
+    assert (
+        f"missed on {missed[0]}% of 4,000 datasets when the gaps were "
+        f"normal, {missed[1]}% when they were log-normal with a log SD of 1, "
+        f"and {missed[2]}% with a log SD of 2"
+    ) in doc
+    assert "profile likelihood interval" in doc
+    assert "Hauck and Donner, 1977" in doc
+    assert "The fit reads the size of the gap." in doc
+    assert "Wald intervals" not in doc
+
+
+# --------------------------------------------------------------------------
 # length_bias input handling
 # --------------------------------------------------------------------------
 
@@ -2286,6 +3319,119 @@ def test_length_bias_rejects_empty_input():
 def test_length_bias_rejects_mismatched_human_labels():
     with pytest.raises(ValueError, match="human_preferences"):
         length_bias([1, 0], np.zeros((2, 2)), human_preferences=[1])
+
+
+@pytest.mark.parametrize("name", ["preferences", "human_preferences"])
+def test_a_wrong_column_of_picks_is_quoted_briefly(name):
+    """5,000 answer texts passed as picks put every one of them into the
+    message, 354,030 characters of it. The refusal gives the count and at
+    most three examples, each cut short."""
+    texts = [
+        f"Patient {i:04d} was seen on ward {i % 7} and " + "said more " * 40
+        for i in range(5000)
+    ]
+    lengths = np.tile([400, 380], (5000, 1))
+    with pytest.raises(ValueError) as refused:
+        if name == "preferences":
+            length_bias(texts, lengths)
+        else:
+            length_bias([1, 0] * 2500, lengths, human_preferences=texts)
+    message = str(refused.value)
+    assert message.startswith(f"{name} must take exactly two values, ")
+    assert "Got 5,000 distinct values, such as 'Patient 0000 " in message
+    assert len(message) < 400
+    assert message.count("Patient") == 3
+    assert "said more" not in message
+
+
+@pytest.mark.parametrize("picks, said", [
+    ([1, 0, 2], "Got 3 distinct values, 1, 0 and 2."),
+    (["A", "B", "tie"], "Got 3 distinct values, 'A', 'B' and 'tie'."),
+    (["x", "y", "x"], "Got 2 distinct values, 'x' and 'y'."),
+    (["x", "x", "x"], "Got 1 distinct value, 'x'."),
+    (np.array([3, 4, 5, 6]), "Got 4 distinct values, such as 3, 4 and 5."),
+])
+def test_a_refused_pick_column_names_its_values_in_order(picks, said):
+    with pytest.raises(ValueError) as refused:
+        length_bias(picks, np.ones((len(picks), 2)))
+    assert str(refused.value).endswith(said)
+
+
+def test_an_answer_text_passed_as_a_length_is_quoted_briefly():
+    text = "The patient said " + "more " * 2000
+    with pytest.raises(ValueError) as refused:
+        length_bias([1, 0], [[400, 380], [text, 420]])
+    message = str(refused.value)
+    assert message.startswith(
+        "lengths must be numbers, got the string 'The patient said "
+    )
+    assert len(message) < 200
+
+
+@pytest.mark.parametrize("picks", [list(_LONG_TUPLES), list(_LONG_BYTES)],
+                         ids=["long-tuples", "long-bytes"])
+@pytest.mark.parametrize("name", ["preferences", "human_preferences"])
+def test_a_refused_pick_column_ends_on_the_dots_of_a_cut_value(picks, name):
+    """Three picks that are not strings, each printing past 42 characters.
+    The list of examples ends the refusal, and the last one ends in the
+    dots of its cut."""
+    values = picks * 4
+    lengths = np.tile([400, 380], (len(values), 1))
+    with pytest.raises(ValueError) as refused:
+        if name == "preferences":
+            length_bias(values, lengths)
+        else:
+            length_bias([1, 0] * 6, lengths, human_preferences=values)
+    message = str(refused.value)
+    cut = [_as_cut(value) for value in picks]
+    assert message == (
+        f"{name} must take exactly two values, either 0 and 1, True and "
+        f"False, or 'A' and 'B', where 1, True and 'A' mean the first "
+        f"option. Got 3 distinct values, {cut[0]}, {cut[1]} and {cut[2]}"
+    )
+    assert cut[2].endswith("...")
+    assert "...." not in message
+
+
+@pytest.mark.parametrize("cell", [
+    tuple(range(100)), list(range(100)), dict(zip(range(30), range(30))),
+    frozenset(range(100, 200)), frozenset({1}), (1, 2),
+], ids=["long-tuple", "long-list", "long-dict", "long-frozenset",
+        "short-frozenset", "short-tuple"])
+def test_a_length_that_is_not_a_number_ends_on_the_dots_of_a_cut_value(cell):
+    lengths = pd.DataFrame({
+        "a": pd.Series([cell, 10, 10, 10], dtype=object),
+        "b": [20, 20, 20, 20],
+    })
+    with pytest.raises(ValueError) as refused:
+        length_bias([1, 0, 1, 0], lengths)
+    message = str(refused.value)
+    shown = _as_cut(cell)
+    closing = "" if shown.endswith("...") else "."
+    assert message == (
+        f"lengths must be numbers, got {shown}{closing} Count the characters "
+        f"in each answer and pass the counts."
+    )
+    assert "...." not in message
+
+
+@pytest.mark.parametrize("make, kind", [
+    (lambda rows: (row for row in rows), "a generator"),
+    (lambda rows: zip(*map(list, zip(*rows))), "a zip"),
+    (lambda rows: map(tuple, rows), "a map"),
+    (lambda rows: {"a": 1, "b": 2}, "a dict"),
+    (lambda rows: 5, "an int"),
+], ids=["generator", "zip", "map", "dict", "int"])
+def test_lengths_that_are_not_rows_are_named_by_their_type(make, kind):
+    """numpy reads each of these as one value, so the refusal said the shape
+    was () and sent the caller to look for a missing column."""
+    rows = [(1, 2), (3, 4), (5, 5), (6, 2)]
+    with pytest.raises(ValueError) as refused:
+        length_bias([1, 0, 1, 0], make(rows))
+    assert str(refused.value) == (
+        f"lengths must have two columns, one per option, got {kind}. Pass a "
+        f"list with the two lengths of each pair, or an (n, 2) array."
+    )
 
 
 # --------------------------------------------------------------------------
@@ -2504,10 +3650,12 @@ def test_mutation_always_reading_the_data_as_randomised(monkeypatch):
 
     The frame is built by hand so the demonstration is exact. Two hundred
     pairs, every one of them flipped, half of the flips toward the output
-    shown first and half toward the one shown second. Counting rows, the
-    A-wins come to exactly half, so the randomised branch reports a rate of
-    0.5 and a p-value of 1. A clean bill of health for a judge that never
-    once named the same output twice.
+    shown first and half toward the one shown second. The randomised branch
+    counts one judgement from each pair, the first, which is the x-first row.
+    The first 100 pairs went to x there and the other 100 to y, so the
+    A-wins come to exactly half of 200, and it reports a rate of 0.5 and a
+    p-value of 1. A clean bill of health for a judge that never once named
+    the same output twice.
     """
     import evalaudit.judge as judge_module
 
@@ -2533,8 +3681,8 @@ def test_mutation_always_reading_the_data_as_randomised(monkeypatch):
     mutated = position_bias(frame)
 
     assert mutated.design == "randomised"
-    assert mutated.n_decisive == 400
-    assert mutated.n_a_wins == 200
+    assert mutated.n_decisive == 200
+    assert mutated.n_a_wins == 100
     assert mutated.position_a_rate == pytest.approx(0.5)
     assert mutated.p_value == pytest.approx(1.0)
     assert np.isnan(mutated.consistency_rate)
@@ -2824,14 +3972,22 @@ def test_both_orders_decides_on_the_interval_it_prints():
 
 
 def test_the_both_orders_verdict_always_agrees_with_its_interval():
+    # Below the fewest flips at which any split can reject a half, the
+    # summary says the check could not test direction, in place of saying
+    # this share is not clear of a half.
+    need = _smallest_testable(0.95)
     for flipped in range(1, 17):
         for first in range(flipped + 1):
             r = position_bias(flips_frame(first, flipped, 4))
             clears = not (r.position_a_ci_low <= 0.5 <= r.position_a_ci_high)
+            testable = flipped >= need
             assert r.has_position_effect == clears, (first, flipped)
-            assert (CANNOT_SHOW_A_DIRECTION in r.summary()) is (not clears), (
-                first, flipped
-            )
+            assert (CANNOT_SHOW_A_DIRECTION in r.summary()) is (
+                testable and not clears
+            ), (first, flipped)
+            assert (
+                "could not test the direction of the flips" in r.summary()
+            ) is (not testable), (first, flipped)
 
 
 def test_the_randomised_design_carries_the_same_interval_fields():
@@ -6218,7 +7374,10 @@ def test_one_undefined_baseline_draw_is_counted_in_the_singular():
         "middle of the human spread than a typical human does will score this "
         "way, so this does not show that the judge is better than a human. "
         "That interval rests on only 2 clusters, so treat the verdict as "
-        "provisional."
+        "provisional. 10 resamples leave fewer than one in each tail of a 95% "
+        "interval, so the bounds sit at or near the most extreme resamples "
+        "drawn and do not estimate a 95% interval. Use at least 40 resamples, "
+        "and 1000 or more for anything you report."
     )
 
 
@@ -6227,14 +7386,19 @@ def test_one_judgement_is_counted_in_the_singular():
     frame = pd.DataFrame([("p0", "x", "y", "x")], columns=COMPARISON_COLUMNS)
     r = position_bias(frame)
     assert (r.design, r.n_decisive) == ("randomised", 1)
+    # One judgement cannot reject a half whatever it says, so the summary
+    # says the check could not test position.
     assert r.summary() == (
         "Each pair was judged once, so this reports the position-A win rate. "
         "Position A won 100.0% of 1 judgement (95% CI: 2.5% to 100.0%, exact "
-        "binomial p=1.0000). The interval includes 50%, so the data cannot "
-        "show that position moved the judge. That does not mean the judge "
-        "ignores position. This assumes presentation order was randomised, "
-        "which the data cannot confirm. If the same system sat in position A "
-        "each time, the same number appears when that system is simply better."
+        "binomial p=1.0000). At 1 judgement no outcome can clear 50% at 95%. "
+        "If it went to one position, the exact binomial test would give "
+        "p=1.0000, and it needs at least 6 decisive judgements to reject a "
+        "half. So this check could not test position. That does not mean the "
+        "judge ignores position. This assumes presentation order was "
+        "randomised, which the data cannot confirm. If the same system sat in "
+        "position A each time, the same number appears when that system is "
+        "simply better."
     )
 
 
@@ -6254,11 +7418,12 @@ def test_one_pair_run_both_ways_is_counted_in_the_singular():
         "rate. The judge named the same output under both orderings on 0.0% "
         "of 1 pair (95% CI: 0.0% to 79.3%). Of the 1 pair it flipped on, 1 "
         "went to whichever output was shown first (100.0%, 95% CI: 2.5% to "
-        "100.0%, exact binomial p=1.0000). That share is not clear of 50% at "
-        "this many flips, so the data cannot show that the flips have a "
-        "direction. That does not mean the judge is free of position bias. "
-        "Inconsistency is its own problem and does not become position bias "
-        "without a direction."
+        "100.0%, exact binomial p=1.0000). At 1 flip no outcome can clear 50% "
+        "at 95%. If it went to one position, the exact binomial test would "
+        "give p=1.0000, and it needs at least 6 flips to reject a half. So "
+        "this check could not test the direction of the flips. That does not "
+        "mean the judge is free of position bias. Inconsistency is its own "
+        "problem and does not become position bias without a direction."
     )
 
 
@@ -6300,11 +7465,13 @@ def test_one_flip_among_two_pairs_is_counted_in_the_singular():
         "consistency rate. The judge named the same output under both "
         "orderings on 50.0% of 2 pairs (95% CI: 9.5% to 90.5%). Of the 1 pair "
         "it flipped on, 1 went to whichever output was shown first (100.0%, "
-        "95% CI: 2.5% to 100.0%, exact binomial p=1.0000). That share is not "
-        "clear of 50% at this many flips, so the data cannot show that the "
-        "flips have a direction. That does not mean the judge is free of "
-        "position bias. Inconsistency is its own problem and does not become "
-        "position bias without a direction."
+        "95% CI: 2.5% to 100.0%, exact binomial p=1.0000). At 1 flip no "
+        "outcome can clear 50% at 95%. If it went to one position, the exact "
+        "binomial test would give p=1.0000, and it needs at least 6 flips to "
+        "reject a half. So this check could not test the direction of the "
+        "flips. That does not mean the judge is free of position bias. "
+        "Inconsistency is its own problem and does not become position bias "
+        "without a direction."
     )
 
 
@@ -6313,9 +7480,9 @@ def test_one_pair_with_no_preference_model_is_singular():
     r = length_bias([1], [[10, 5]])
     assert (r.n, r.note) == (1, NOTE_ONE_OUTCOME)
     assert r.summary() == (
-        "No judge preference model: the outcome never varied, so there is "
-        "nothing to model (1 pair). The judge picked the longer answer on "
-        "100.0% of pairs. Without human labels there is no second model, so "
+        "No judge preference model was fitted (1 pair). The outcome never "
+        "varied, so there is nothing to model. The judge picked the longer "
+        "answer on 100.0% of pairs. Without human labels there is no second model, so "
         "this cannot separate a length preference from longer answers being "
         "better. Supply human_preferences to get the sharper of the two."
     )
@@ -6330,29 +7497,48 @@ def test_a_length_step_that_prints_as_one_character_is_singular():
     assert r.sd_difference == pytest.approx(1.0)
     assert np.isfinite(r.coefficient)
     assert r.summary() == (
-        "Judge preference against length: 1 character of extra length "
+        "In the judge preference model, 1 character of extra length "
         "multiplies the odds the judge picks that answer by 1.00 (95% CI: "
-        "0.05 to 18.91, p=1.0000, 3 pairs). It picked the longer answer on "
+        "0.03 to 33.30, p=1.0000, 3 pairs). It picked the longer answer on "
         "33.3% of pairs. The interval includes an odds ratio of 1, so the "
         "data cannot show that length moved the judge. That does not mean "
-        "length plays no part in its choices. Without human labels there is "
+        "length plays no part in its choices. The model reads the size of "
+        "the gap, so it can miss a judge that favours the longer answer as "
+        "often at a small gap as at a large one. The share of longer picks "
+        "above is the figure to read for that. Without human labels there is "
         "no second model, so this cannot separate a length preference from "
         "longer answers being better. Supply human_preferences to get the "
         "sharper of the two."
     )
+    # The slope is 0 by symmetry. The log likelihood there is
+    # 2 log(2/3) + log(1/3), and the bounds are where twice the fall from it
+    # reaches the chi-squared quantile.
+    _, lo, hi, p = profile_reference([-1, 0, 1], [1, 0, 1])
+    assert (math.exp(lo), math.exp(hi)) == (
+        pytest.approx(0.03, abs=0.005), pytest.approx(33.30, abs=0.005)
+    )
+    assert p == pytest.approx(1.0)
+    assert r.ci_low == pytest.approx(lo, rel=1e-6)
+    assert r.ci_high == pytest.approx(hi, rel=1e-6)
 
 
 def test_one_disagreement_with_no_model_is_singular():
-    """Two pairs and one disagreement, which the length difference splits
-    from the agreement. It said "(1 disagreements)"."""
+    """Two pairs and one disagreement. It said "(1 disagreements)".
+
+    Until 0.7.0 both fits here reported that the length difference splits
+    the outcome perfectly. Any two pairs that differ in both outcome and
+    length are split that way, so it said nothing about length, and the
+    separation is what audit now reads as a length preference. Two pairs
+    are too few for a slope and an intercept, and both fits say that.
+    """
     r = length_bias([1, 0], [[10, 5], [6, 5]], human_preferences=[1, 1])
-    assert (r.n_disagreements, r.disagreement_note) == (1, NOTE_SEPARATED)
+    assert (r.n_disagreements, r.disagreement_note) == (1, NOTE_TOO_FEW_PAIRS)
     assert r.summary() == (
-        "No judge preference model: length difference splits the outcome "
-        "perfectly, so the coefficient is unbounded (2 pairs). The judge "
-        "picked the longer answer on 50.0% of pairs. No disagreement model: "
-        "length difference splits the outcome perfectly, so the coefficient "
-        "is unbounded (1 disagreement)."
+        "No judge preference model was fitted (2 pairs). A slope and an "
+        "intercept cannot both be estimated from fewer than three pairs. The "
+        "judge picked the longer answer on 50.0% of pairs. No disagreement "
+        "model was fitted (1 disagreement). A slope and an intercept cannot "
+        "both be estimated from fewer than three pairs."
     )
 
 
@@ -6367,12 +7553,13 @@ def test_one_disagreement_with_a_fitted_model_is_singular():
     assert r.disagreement_sd_difference == pytest.approx(1.0)
     assert np.isfinite(r.disagreement_coefficient)
     assert r.summary() == (
-        "No judge preference model: the outcome never varied, so there is "
-        "nothing to model (3 pairs). The judge picked the longer answer on "
-        "33.3% of pairs. Judge-human disagreement against the same length "
-        "difference, oriented by what the humans picked: 1 character "
-        "multiplies the odds the judge breaks with them by 1.00 (95% CI: 0.05 "
-        "to 18.91, p=1.0000, 1 disagreement). That interval includes an odds "
+        "No judge preference model was fitted (3 pairs). The outcome never "
+        "varied, so there is nothing to model. The judge picked the longer "
+        "answer on 33.3% of pairs. In the disagreement model, judge-human "
+        "disagreement is fitted against the same length difference, oriented "
+        "by what the humans picked, and 1 character "
+        "multiplies the odds the judge breaks with them by 1.00 (95% CI: 0.03 "
+        "to 33.30, p=1.0000, 1 disagreement). That interval includes an odds "
         "ratio of 1, so the data cannot show that the judge breaks with the "
         "humans toward longer or shorter answers. That does not mean it "
         "follows them on length. Holding the human verdict fixed strips the "
@@ -6380,3 +7567,5551 @@ def test_one_disagreement_with_a_fitted_model_is_singular():
         "does not remove the rest, since a binary label is a coarse measure "
         "of quality. Read this as an indication rather than as proof."
     )
+
+
+# --------------------------------------------------------------------------
+# 0.7.0, length_bias never hides a failed or undefined fit (EA-005)
+#
+# A judge that took the longer answer on every pair has no finite slope,
+# and before 0.7.0 audit read that as "The data cannot show a length
+# effect", a clean pass on the strongest length preference the data could
+# show. Quasi-complete separation and NaN lengths both came out as "the fit
+# did not converge", which names the wrong cause. Each fit now carries a
+# status code and, when the outcome is separated, the direction the slope
+# runs off in.
+# --------------------------------------------------------------------------
+
+def always_longer_pairs(n=100, seed=2026):
+    """The historical case. About a hundred pairs of answers measured in
+    characters, and a judge that took the longer one every time."""
+    rng = np.random.default_rng(seed)
+    len_a = rng.integers(200, 900, n)
+    len_b = rng.integers(200, 900, n)
+    assert (len_a != len_b).all(), "the fixture should hold no equal pair"
+    return (len_a > len_b).astype(int), np.column_stack([len_a, len_b])
+
+
+def splits_cleanly(x, y):
+    """Complete separation, from the definition. Every x with outcome 0 sits
+    strictly below every x with outcome 1, or strictly above."""
+    x, y = np.asarray(x, float), np.asarray(y)
+    zeros, ones = x[y == 0], x[y == 1]
+    return bool(zeros.max() < ones.min() or ones.max() < zeros.min())
+
+
+def profile_loglik(x, y, slope):
+    """Log-likelihood at a fixed slope, maximised over the intercept.
+
+    Written from the definition with scipy's scalar minimiser, so it shares
+    nothing with the Newton steps in judge.py.
+    """
+    from scipy.optimize import minimize_scalar
+
+    x, y = np.asarray(x, float), np.asarray(y, float)
+
+    def negative(intercept):
+        z = intercept + slope * x
+        return -float(np.sum(y * z - np.logaddexp(0.0, z)))
+
+    return -minimize_scalar(negative).fun
+
+
+def statsmodels_logit_at(x, y, confidence):
+    """Slope from statsmodels, with the interval at ``confidence`` and the
+    p-value from profile_reference."""
+    design = sm.add_constant(np.asarray(x, dtype=float))
+    fit = sm.Logit(np.asarray(y, dtype=float), design).fit(disp=0)
+    _, lo, hi, p = profile_reference(x, y, confidence)
+    return float(fit.params[1]), lo, hi, p
+
+
+def test_the_historical_always_longer_judge_has_no_finite_slope():
+    """About a hundred pairs, and the judge took the longer answer on all
+    of them. The result says so, says the slope has no finite estimate, and
+    carries the direction in fields audit can read."""
+    pref, lengths = always_longer_pairs()
+    assert splits_cleanly(lengths[:, 0] - lengths[:, 1], pref)
+
+    r = length_bias(pref, lengths)
+
+    assert r.n == 100
+    assert r.longer_rate == 1.0
+    assert np.isnan(r.coefficient)
+    assert np.isnan(r.ci_low) and np.isnan(r.ci_high)
+    assert np.isnan(r.p_value)
+    assert r.note == NOTE_SEPARATED
+    assert r.status == STATUS_COMPLETE_SEPARATION
+    assert r.separation_direction == 1
+    assert r.separated
+    text = r.summary()
+    assert "picked the longer answer on 100.0% of pairs" in text
+    assert "has no finite slope" in text
+    assert "toward the longer answer" in text
+    assert "It does not show that length caused the choice." in text
+    assert "did not converge" not in text
+
+
+def test_the_historical_case_with_humans_is_unbounded_in_both_fits():
+    """A judge that always takes the longer answer breaks with the humans
+    exactly where they took the shorter one, so the disagreement fit is
+    separated too, in the same direction."""
+    pref, lengths = always_longer_pairs()
+    human = np.random.default_rng(7).integers(0, 2, pref.size)
+    oriented = human_oriented_difference(human, lengths)
+    assert splits_cleanly(oriented, (pref != human).astype(int))
+
+    r = length_bias(pref, lengths, human_preferences=human)
+
+    assert r.disagreement_status == STATUS_COMPLETE_SEPARATION
+    assert r.disagreement_separation_direction == 1
+    assert r.disagreement_separated
+    assert np.isnan(r.disagreement_coefficient)
+    assert r.disagreement_note == NOTE_SEPARATED
+    text = r.summary()
+    assert "breaks with the humans toward the longer answer" in text
+    assert "It does not show that length caused the disagreement." in text
+
+
+def test_a_judge_that_always_takes_the_shorter_answer_runs_the_other_way():
+    pref, lengths = always_longer_pairs()
+    shorter = 1 - pref
+
+    r = length_bias(shorter, lengths)
+
+    assert r.longer_rate == 0.0
+    assert r.status == STATUS_COMPLETE_SEPARATION
+    assert r.separation_direction == -1
+    assert "picked the longer answer on 0.0% of pairs" in r.summary()
+    assert "toward the shorter answer" in r.summary()
+
+
+def test_quasi_complete_separation_is_named_and_not_called_non_convergence():
+    """The case from the 0.6.0 review. Two pairs tie at a length difference
+    of zero with opposite outcomes, and every other pair sits on its own
+    side. No finite slope maximises the likelihood, which the profile
+    likelihood shows from the definition. It rises with the slope toward
+    the limit the tied pair sets, 2 log(1/2), and never reaches it.
+    """
+    x = np.array([-200, -100, -50, 0, 0, 50, 100, 200.0])
+    y = np.array([0, 0, 0, 0, 1, 1, 1, 1])
+    lengths = np.column_stack([500 + x / 2, 500 - x / 2])
+    limit = 2 * math.log(0.5)
+    rising = [profile_loglik(x, y, s) for s in (0.005, 0.01, 0.02, 0.05)]
+    assert all(a < b for a, b in zip(rising, rising[1:]))
+    assert all(v < limit for v in rising)
+    assert not splits_cleanly(x, y)
+
+    r = length_bias(y, lengths)
+
+    assert np.isnan(r.coefficient)
+    assert r.status == STATUS_QUASI_SEPARATION
+    assert r.note == NOTE_QUASI_SEPARATED
+    assert r.separation_direction == 1
+    assert r.separated
+    assert "did not converge" not in r.summary()
+    assert "has no finite slope" in r.summary()
+
+
+def test_an_always_longer_judge_with_equal_length_pairs_is_quasi_separated():
+    """The historical case with four pairs of equal length, which the judge
+    split two and two. It took the longer answer whenever there was one."""
+    pref, lengths = always_longer_pairs()
+    lengths = lengths.copy()
+    pref = pref.copy()
+    lengths[:4, 1] = lengths[:4, 0]
+    pref[:4] = [1, 0, 1, 0]
+
+    r = length_bias(pref, lengths)
+
+    assert r.status == STATUS_QUASI_SEPARATION
+    assert r.separation_direction == 1
+    assert r.longer_rate == pytest.approx(96 / 100)
+    assert "picked the longer answer on 96.0% of pairs" in r.summary()
+
+
+def test_two_pairs_are_too_few_for_a_slope_whatever_they_hold():
+    """Two pairs that differ in outcome and in length are always split
+    perfectly, so that split carries no information about length. Checked
+    over every ordering of two distinct differences."""
+    for x in ([1.0, 5.0], [5.0, 1.0]):
+        for y in ([0, 1], [1, 0]):
+            assert splits_cleanly(x, y)
+
+    r = length_bias([1, 0], [[10, 5], [6, 5]])
+
+    assert r.status == STATUS_TOO_FEW_PAIRS
+    assert r.note == NOTE_TOO_FEW_PAIRS
+    assert r.separation_direction == 0
+    assert not r.separated
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 5 (STATS-06, AUD-C4). How often a judge that ignores length
+# splits the pairs as cleanly as the fit did.
+#
+# A clean split is the strongest association a fit can show, and on a few
+# pairs a coin makes one. Given k outcomes of one kind among n pairs, a
+# judge whose picks ignore length puts any k of the n pairs on that side
+# with equal chance. The reference below counts, one placement at a time,
+# the share that split the outcome along the length difference with at
+# most a tie at the cut. With distinct differences that share is
+# 2 / C(n, k), one placement each way.
+# --------------------------------------------------------------------------
+
+def brute_force_split_probability(x, y):
+    """The share of placements of the outcomes that split them along x.
+
+    Every set of k positions out of n is tried, where k is the number of
+    ones in y. A placement splits when every zero sits at or below every
+    one, or at or above. Counted from the definition, sharing nothing with
+    judge.py.
+    """
+    import itertools
+
+    x = np.asarray(x, dtype=float)
+    n, k = x.size, int(np.sum(y))
+    hits = total = 0
+    for chosen in itertools.combinations(range(n), k):
+        ones = np.zeros(n, dtype=bool)
+        ones[list(chosen)] = True
+        total += 1
+        if (x[~ones].max() <= x[ones].min()
+                or x[ones].max() <= x[~ones].min()):
+            hits += 1
+    return hits / total
+
+
+def test_a_split_on_five_pairs_has_the_exact_chance_probability():
+    """The STATS-06 input. Three picks of A on five distinct differences,
+    and they are the three longest A answers. A judge that ignores length
+    does that, or its mirror, in 2 of the C(5, 3) = 10 placements."""
+    picks = [1, 1, 0, 0, 1]
+    lengths = [[250, 200], [220, 200], [190, 200], [170, 200], [205, 200]]
+    x = [a - b for a, b in lengths]
+
+    r = length_bias(picks, lengths)
+
+    assert r.status == STATUS_COMPLETE_SEPARATION
+    assert r.separation_p_value == pytest.approx(2 / math.comb(5, 3))
+    assert r.separation_p_value == pytest.approx(
+        brute_force_split_probability(x, picks)
+    )
+    assert math.isnan(r.disagreement_separation_p_value)
+
+
+def test_a_split_with_tied_differences_counts_the_tied_placements():
+    """The quasi-separated case. Two pairs tie at a difference of zero with
+    opposite outcomes, so either of them can sit on the A side of the cut.
+    Four placements of the 70 split, which 2 / C(8, 4) undercounts."""
+    x = np.array([-200, -100, -50, 0, 0, 50, 100, 200.0])
+    y = np.array([0, 0, 0, 0, 1, 1, 1, 1])
+    lengths = np.column_stack([500 + x / 2, 500 - x / 2])
+
+    r = length_bias(y, lengths)
+
+    assert r.status == STATUS_QUASI_SEPARATION
+    assert brute_force_split_probability(x, y) == pytest.approx(4 / 70)
+    assert r.separation_p_value == pytest.approx(4 / 70)
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_the_split_probability_matches_the_count_on_small_inputs(seed):
+    """Random small inputs with ties in the differences, with and without
+    humans. Every separated fit carries the counted share, and every other
+    fit carries NaN."""
+    rng = np.random.default_rng(seed)
+    n = int(rng.integers(3, 10))
+    lengths = rng.integers(0, 5, size=(n, 2)) * 10
+    picks = rng.integers(0, 2, n)
+    human = rng.integers(0, 2, n)
+
+    r = length_bias(picks, lengths, human_preferences=human)
+
+    x = lengths[:, 0] - lengths[:, 1]
+    if r.separated:
+        assert r.separation_p_value == pytest.approx(
+            brute_force_split_probability(x, picks)
+        )
+    else:
+        assert math.isnan(r.separation_p_value)
+    oriented = human_oriented_difference(human, lengths)
+    disagrees = (picks != human).astype(int)
+    if r.disagreement_separated:
+        assert r.disagreement_separation_p_value == pytest.approx(
+            brute_force_split_probability(oriented, disagrees)
+        )
+    else:
+        assert math.isnan(r.disagreement_separation_p_value)
+
+
+def test_the_historical_split_is_far_too_clean_for_chance():
+    """A hundred pairs, the judge took the longer answer every time. The
+    chance a judge that ignores length does that is 2 / C(100, k), far
+    below any level, and the summary keeps its reading."""
+    pref, lengths = always_longer_pairs()
+    k = int(pref.sum())
+
+    r = length_bias(pref, lengths)
+
+    assert r.separation_p_value == pytest.approx(2 / math.comb(100, k))
+    text = r.summary()
+    assert "as strong an association with length as these pairs can show" \
+        in text
+    assert "ignores length" not in text
+
+
+def test_a_split_a_coin_makes_says_the_data_cannot_show_it():
+    """Five pairs split with probability 0.2. The summary says how often a
+    judge that ignores length does this, and that the data cannot show the
+    choices follow length. It no longer calls the split as strong an
+    association as the pairs can show."""
+    picks = [1, 1, 0, 0, 1]
+    lengths = [[250, 200], [220, 200], [190, 200], [170, 200], [205, 200]]
+
+    r = length_bias(picks, lengths)
+
+    assert r.summary() == (
+        "The judge preference model has no finite slope (5 pairs). Length "
+        "difference splits the outcome perfectly, so the coefficient is "
+        "unbounded. The judge picked the longer answer on 100.0% of pairs. "
+        "Its choices run toward the longer answer with no pair out of order. "
+        "A judge that ignores length splits the pairs this cleanly with exact "
+        "probability p=0.2000, given how often it picked A, so the data cannot "
+        "show that its choices follow length. That does not mean they ignore "
+        "it. Without human labels there is no second model, so this cannot "
+        "separate a length preference from longer answers being better. "
+        "Supply human_preferences to get the sharper of the two."
+    )
+
+
+def test_a_disagreement_split_a_coin_makes_says_so_too():
+    """Four pairs, the judge broke with the humans on the one with the
+    largest oriented difference. 2 / C(4, 1) = 0.5 of placements split."""
+    picks = [1, 1, 1, 0]
+    human = [1, 1, 1, 1]
+    lengths = [[300, 200], [250, 200], [210, 200], [100, 200]]
+    oriented = human_oriented_difference(np.array(human), np.array(lengths))
+    disagrees = (np.array(picks) != np.array(human)).astype(int)
+    assert brute_force_split_probability(oriented, disagrees) == 0.5
+
+    r = length_bias(picks, lengths, human_preferences=human)
+
+    assert r.disagreement_status == STATUS_COMPLETE_SEPARATION
+    assert r.disagreement_separation_p_value == pytest.approx(0.5)
+    text = r.summary()
+    assert (
+        " The disagreement model has no finite slope (1 disagreement). Length "
+        "difference splits the outcome perfectly, so the coefficient is "
+        "unbounded. The judge breaks with the humans toward the longer "
+        "answer with no pair out of order. A judge that ignores length breaks "
+        "with the humans this cleanly with exact probability p=0.5000, given "
+        "how often it broke with them, so the data cannot show that its "
+        "disagreements follow length. That does not mean they ignore it."
+    ) in text
+    assert text.endswith("That does not mean they ignore it.")
+
+
+@pytest.mark.parametrize("confidence, said", [(0.9, False), (0.95, True)])
+def test_the_split_sentence_follows_the_confidence(confidence, said):
+    """Six pairs, three picks of A on the longest A answers, so 2 / C(6, 3)
+    = 0.1. That is not above 1 - 0.9, so the split counts there, and it is
+    above 1 - 0.95, so the summary says a coin makes it."""
+    picks = [1, 1, 1, 0, 0, 0]
+    lengths = [[260, 200], [240, 200], [220, 200], [190, 200], [170, 200],
+               [150, 200]]
+    r = length_bias(picks, lengths, confidence=confidence)
+    assert r.separation_p_value == pytest.approx(0.1)
+    assert ("ignores length" in r.summary()) is said
+
+
+def test_a_result_built_without_the_split_probability_reads_as_before():
+    """The field defaults to NaN, and a separated result built by hand
+    without it keeps the summary it had."""
+    pref, lengths = always_longer_pairs()
+    r = length_bias(pref, lengths)
+    built = dataclasses.replace(r, separation_p_value=float("nan"))
+    assert built.summary() == r.summary()
+    assert "ignores length" not in built.summary()
+
+
+def test_a_fit_that_runs_out_of_steps_says_it_did_not_converge(monkeypatch):
+    import evalaudit.judge as judge_module
+
+    rng = np.random.default_rng(70)
+    _, judge, lengths = quality_pairs(400, rng, judge_length_weight=0.004)
+    monkeypatch.setattr(judge_module, "_MAX_IRLS_STEPS", 1)
+
+    r = length_bias(judge, lengths)
+
+    assert np.isnan(r.coefficient)
+    assert r.status == STATUS_NOT_CONVERGED
+    assert r.note == NOTE_NO_CONVERGENCE
+    assert r.separation_direction == 0
+    assert (
+        "No judge preference model was fitted (400 pairs). The fit did not "
+        "converge."
+    ) in r.summary()
+
+
+def test_every_fit_carries_a_status_code():
+    rng = np.random.default_rng(83)
+    varied = np.column_stack([rng.normal(900, 100, 50), rng.normal(900, 100, 50)])
+    _, judge, lengths = quality_pairs(200, rng, judge_length_weight=0.01)
+
+    cases = [
+        (length_bias(np.ones(50, dtype=int), varied), STATUS_NO_OUTCOME_VARIATION),
+        (
+            length_bias(rng.integers(0, 2, 60), np.full((60, 2), 300.0)),
+            STATUS_NO_PREDICTOR_VARIATION,
+        ),
+        (length_bias(judge, lengths), STATUS_FITTED),
+    ]
+    for r, status in cases:
+        assert r.status == status
+        assert r.separation_direction == 0
+        assert r.disagreement_status == STATUS_NOT_RUN
+        assert r.disagreement_separation_direction == 0
+
+    agreeing = length_bias(judge, lengths, human_preferences=judge.copy())
+    assert agreeing.disagreement_status == STATUS_NO_OUTCOME_VARIATION
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf], ids=str)
+def test_length_bias_refuses_a_length_that_is_not_finite(bad):
+    lengths = np.array([[400.0, 380.0], [350.0, 420.0], [500.0, 300.0]])
+    lengths[1, 0] = bad
+    with pytest.raises(ValueError, match=re.escape(
+        f"lengths must be finite, got {bad} in row 1 counting from 0."
+    )):
+        length_bias([1, 0, 1], lengths)
+
+
+def test_length_bias_counts_the_rows_that_are_not_finite():
+    lengths = np.array([[400.0, 380.0], [np.nan, 420.0], [500.0, np.nan]])
+    with pytest.raises(ValueError, match=re.escape(
+        "lengths must be finite, got nan in 2 of 3 rows, the first in row 1 "
+        "counting from 0."
+    )):
+        length_bias([1, 0, 1], lengths)
+
+
+def test_length_bias_refuses_a_nan_length_in_a_frame():
+    frame = pd.DataFrame({"a": [400.0, None, 500.0], "b": [380.0, 420.0, 300.0]})
+    with pytest.raises(ValueError, match="lengths must be finite, got nan"):
+        length_bias([1, 0, 1], frame)
+
+
+def test_length_bias_refuses_a_negative_length():
+    with pytest.raises(ValueError, match=re.escape(
+        "lengths must not be negative, got -5.0 in row 2 counting from 0."
+    )):
+        length_bias([1, 0, 1], [[400, 380], [350, 420], [-5, 300]])
+
+
+def test_length_bias_accepts_a_zero_length():
+    """An empty answer has length zero, and it is a real answer."""
+    r = length_bias([1, 0, 1, 0], [[0, 380], [350, 0], [500, 300], [10, 20]])
+    assert r.n == 4
+
+
+def test_length_bias_refuses_lengths_that_are_not_numbers():
+    with pytest.raises(ValueError, match=re.escape(
+        "lengths must be numbers, got the string 'long' in row 1, column 0, "
+        "counting from 0."
+    )):
+        length_bias([1, 0], [[400, 380], ["long", 420]])
+
+
+@pytest.mark.parametrize("missing", [None, np.nan, pd.NA], ids=str)
+@pytest.mark.parametrize("name", ["preferences", "human_preferences"])
+def test_length_bias_refuses_a_missing_pick(name, missing):
+    picks = [1, 0, missing, 1]
+    lengths = [[400, 380], [350, 420], [500, 300], [10, 20]]
+    message = re.escape(
+        f"{name} must name a pick for every pair, got a missing value in "
+        f"row 2 counting from 0."
+    )
+    with pytest.raises(ValueError, match=message):
+        if name == "preferences":
+            length_bias(picks, lengths)
+        else:
+            length_bias([1, 0, 1, 1], lengths, human_preferences=picks)
+
+
+def test_length_bias_does_not_mutate_its_inputs():
+    rng = np.random.default_rng(88)
+    human, judge, lengths = quality_pairs(100, rng, judge_length_weight=0.01)
+    frame = pd.DataFrame(lengths, columns=["a", "b"])
+    before = (human.copy(), judge.copy(), lengths.copy(), frame.copy())
+
+    length_bias(judge, lengths, human_preferences=human)
+    length_bias(judge, frame, human_preferences=human)
+
+    assert np.array_equal(human, before[0])
+    assert np.array_equal(judge, before[1])
+    assert np.array_equal(lengths, before[2])
+    pd.testing.assert_frame_equal(frame, before[3])
+
+
+@pytest.mark.parametrize("scale", [1e-9, 1e6])
+def test_lengths_far_from_characters_fit_the_same_slope(scale):
+    """The slope in any unit is the slope in characters divided by the
+    scale. statsmodels fits the character-scale data, and the reference is
+    scaled from there. At 1e-9 the unscaled Newton steps never met their
+    absolute step tolerance and reported "the fit did not converge"."""
+    rng = np.random.default_rng(70)
+    _, judge, lengths = quality_pairs(400, rng, judge_length_weight=0.004)
+    coef, lo, hi, p = statsmodels_logit(lengths[:, 0] - lengths[:, 1], judge)
+
+    r = length_bias(judge, lengths * scale)
+
+    assert r.status == STATUS_FITTED
+    assert r.coefficient * scale == pytest.approx(coef, rel=1e-6)
+    assert r.ci_low * scale == pytest.approx(lo, rel=1e-6)
+    assert r.ci_high * scale == pytest.approx(hi, rel=1e-6)
+    assert r.p_value == pytest.approx(p, rel=1e-6)
+    assert r.odds_ratio_per_sd == pytest.approx(
+        length_bias(judge, lengths).odds_ratio_per_sd, rel=1e-9
+    )
+
+
+def test_lengths_near_a_billion_fit_the_same_slope():
+    """Answers around 1e9 characters long, so the differences sit on top of
+    a large offset. The slope reads the differences only."""
+    rng = np.random.default_rng(70)
+    _, judge, lengths = quality_pairs(400, rng, judge_length_weight=0.004)
+    coef, lo, hi, p = statsmodels_logit(lengths[:, 0] - lengths[:, 1], judge)
+
+    r = length_bias(judge, lengths + 1e9)
+
+    assert r.coefficient == pytest.approx(coef, rel=1e-6)
+    assert r.ci_low == pytest.approx(lo, rel=1e-6)
+    assert r.ci_high == pytest.approx(hi, rel=1e-6)
+
+
+@pytest.mark.parametrize("offset", [2.0**30, 2.0**40])
+def test_length_differences_on_a_large_offset_fit_the_same_slope(offset):
+    """Answer A is about a billion characters longer every time, so the
+    differences themselves sit on a large offset. Whole-number lengths keep
+    every difference exact in floating point, and the offset only moves the
+    intercept, so the slope, both bounds and the p-value must come out as
+    they do without it. Read from 0, the differences lost their gaps to
+    rounding. On these pairs the slope was off by 0.3% at 2 ** 30 and by
+    14% at 2 ** 40, and the p-value by 176% at 2 ** 40."""
+    rng = np.random.default_rng(70)
+    _, judge, lengths = quality_pairs(400, rng, judge_length_weight=0.004)
+    lengths = np.round(lengths)
+    shifted = lengths + [offset, 0.0]
+    assert np.array_equal(shifted[:, 0] - shifted[:, 1] - offset,
+                          lengths[:, 0] - lengths[:, 1])
+
+    plain = length_bias(judge, lengths)
+    r = length_bias(judge, shifted)
+
+    assert plain.status == r.status == STATUS_FITTED
+    assert r.coefficient == pytest.approx(plain.coefficient, rel=1e-9)
+    assert r.ci_low == pytest.approx(plain.ci_low, rel=1e-9)
+    assert r.ci_high == pytest.approx(plain.ci_high, rel=1e-9)
+    assert r.p_value == pytest.approx(plain.p_value, rel=1e-9)
+
+
+# --------------------------------------------------------------------------
+# 0.7.0, position_bias and length_bias take a confidence level (AUDIT 14b)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("confidence", [0.80, 0.90, 0.99])
+def test_both_length_fits_match_statsmodels_at_each_level(confidence):
+    rng = np.random.default_rng(76)
+    human, judge, lengths = quality_pairs(500, rng, judge_length_weight=0.01)
+
+    r = length_bias(judge, lengths, human_preferences=human, confidence=confidence)
+
+    coef, lo, hi, p = statsmodels_logit_at(
+        lengths[:, 0] - lengths[:, 1], judge, confidence
+    )
+    assert r.coefficient == pytest.approx(coef, rel=1e-6, abs=1e-10)
+    assert r.ci_low == pytest.approx(lo, rel=1e-5, abs=1e-9)
+    assert r.ci_high == pytest.approx(hi, rel=1e-5, abs=1e-9)
+    assert r.p_value == pytest.approx(p, rel=1e-5, abs=1e-12)
+
+    coef, lo, hi, p = statsmodels_logit_at(
+        human_oriented_difference(human, lengths),
+        (judge != human).astype(int), confidence,
+    )
+    assert r.disagreement_coefficient == pytest.approx(coef, rel=1e-6, abs=1e-10)
+    assert r.disagreement_ci_low == pytest.approx(lo, rel=1e-5, abs=1e-9)
+    assert r.disagreement_ci_high == pytest.approx(hi, rel=1e-5, abs=1e-9)
+    assert r.disagreement_p_value == pytest.approx(p, rel=1e-5, abs=1e-12)
+
+    assert r.confidence == confidence
+    assert r.summary().count(f"({confidence * 100:.0f}% CI:") == 2
+
+
+@pytest.mark.parametrize("confidence", [0.90, 0.99])
+def test_position_bias_intervals_follow_the_confidence_level(confidence):
+    alpha = 1 - confidence
+    randomised = position_bias(
+        randomised_frame(120, 0.6, np.random.default_rng(64)),
+        confidence=confidence,
+    )
+    lo, hi = proportion_confint(
+        randomised.n_a_wins, randomised.n_decisive, alpha=alpha, method="beta"
+    )
+    assert randomised.ci_low == pytest.approx(lo, abs=1e-12)
+    assert randomised.ci_high == pytest.approx(hi, abs=1e-12)
+    assert randomised.confidence == confidence
+    assert f"({confidence * 100:.0f}% CI:" in randomised.summary()
+
+    both = position_bias(flips_frame(7, 9, 21), confidence=confidence)
+    lo, hi = proportion_confint(7, 9, alpha=alpha, method="beta")
+    assert both.position_a_ci_low == pytest.approx(lo, abs=1e-12)
+    assert both.position_a_ci_high == pytest.approx(hi, abs=1e-12)
+    lo, hi = proportion_confint(21, 30, alpha=alpha, method="wilson")
+    assert both.ci_low == pytest.approx(lo, abs=1e-12)
+    assert both.ci_high == pytest.approx(hi, abs=1e-12)
+    assert both.summary().count(f"{confidence * 100:.0f}% CI:") == 2
+
+
+@pytest.mark.parametrize("confidence", [0.90, 0.99])
+def test_the_position_verdict_matches_the_exact_test_at_each_level(confidence):
+    """The interval inverts the exact test at any level, so the verdict and
+    the p-value agree about a half at 1 - confidence. The p-value is the
+    hand-written sum of binomial coefficients."""
+    for n in range(1, 26):
+        for k in range(n + 1):
+            r = position_bias(exact_randomised_frame(k, n), confidence=confidence)
+            p = exact_two_sided_p(k, n)
+            assert r.p_value == pytest.approx(p, abs=1e-12), (k, n)
+            assert r.has_position_effect is (p < 1 - confidence), (k, n)
+
+
+def test_the_same_judge_clears_a_half_at_95_and_not_at_99():
+    """21 of 30, exact p = 0.0428."""
+    assert exact_two_sided_p(21, 30) == pytest.approx(0.0428, abs=5e-5)
+    frame = exact_randomised_frame(21, 30)
+
+    assert position_bias(frame).has_position_effect
+    assert not position_bias(frame, confidence=0.99).has_position_effect
+    assert RANDOMISED_INCLUDES_A_HALF in position_bias(
+        frame, confidence=0.99
+    ).summary()
+
+
+# --------------------------------------------------------------------------
+# 0.7.0, position_bias's seed has no effect (EA-027, AUDIT 14a)
+# --------------------------------------------------------------------------
+
+def assert_same_result(one, two):
+    """Field by field, so NaN on both sides counts as the same."""
+    for field in one.__dataclass_fields__:
+        a, b = getattr(one, field), getattr(two, field)
+        if isinstance(a, float) and np.isnan(a):
+            assert np.isnan(b), field
+        else:
+            assert a == b, field
+
+
+def test_position_bias_seed_changes_nothing_in_the_both_orders_design():
+    frame = both_orders_frame(60, 0.6, np.random.default_rng(66), first_share=0.8)
+
+    base = position_bias(frame)
+    for seed in (1, 12345, 2 ** 31):
+        assert_same_result(base, position_bias(frame, seed=seed))
+
+
+# --------------------------------------------------------------------------
+# 0.7.0, missing and malformed ids (EA-012, EA-025)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("missing", [None, np.nan, pd.NA], ids=str)
+def test_position_bias_refuses_a_row_with_no_pair_id(missing):
+    """The row was dropped by groupby in the both-orders branch and still
+    counted in n_judgements."""
+    frame = pd.DataFrame(
+        [("p1", "x", "y", "x"), ("p1", "y", "x", "x"), (missing, "x", "y", "y")],
+        columns=COMPARISON_COLUMNS,
+    )
+    with pytest.raises(ValueError, match=re.escape(
+        "comparisons has no pair_id in 1 of 3 rows, at index 2."
+    )):
+        position_bias(frame)
+
+
+def test_position_bias_refuses_rows_with_no_pair_id_in_the_randomised_design():
+    frame = pd.DataFrame(
+        [(None, "x", "y", "x"), (np.nan, "y", "x", "x"), ("p1", "u", "v", "u")],
+        columns=COMPARISON_COLUMNS,
+    )
+    with pytest.raises(ValueError, match=re.escape(
+        "comparisons has no pair_id in 2 of 3 rows, the first at index 0."
+    )):
+        position_bias(frame)
+
+
+@pytest.mark.parametrize("column", ["option_a", "option_b"])
+def test_position_bias_refuses_a_row_with_a_missing_option(column):
+    frame = randomised_frame(10, 0.5, np.random.default_rng(67))
+    frame[column] = frame[column].astype(object)
+    frame.loc[4, column] = None
+    frame.loc[4, "winner"] = None
+    with pytest.raises(ValueError, match=re.escape(
+        f"comparisons has no {column} in 1 of 10 rows, at index 4."
+    )):
+        position_bias(frame)
+
+
+def test_position_bias_reads_an_empty_string_pair_id_as_an_id():
+    """Only None, NaN and pd.NA are missing. An empty string is an id like
+    any other, the way human_baseline reads its ids."""
+    frame = pd.DataFrame(
+        [("", "x", "y", "x"), ("", "y", "x", "x")], columns=COMPARISON_COLUMNS
+    )
+    r = position_bias(frame)
+    assert (r.design, r.n_pairs, r.n_pairs_scored) == ("both_orders", 1, 1)
+
+
+def test_position_bias_leaves_a_repeated_row_out_and_counts_it():
+    """A row that appears twice is one pair judged again, or a copied row.
+    Neither is a second independent judgement, so the pair counts once and
+    the extra row is counted as a repeat. It used to be a sixth judgement."""
+    frame = exact_randomised_frame(3, 5)
+    doubled = pd.concat([frame, frame.iloc[[0]]], ignore_index=True)
+
+    r = position_bias(doubled)
+
+    assert (r.n_judgements, r.n_decisive, r.n_a_wins) == (5, 5, 3)
+    assert r.n_repeats == 1
+    assert r.n_pairs == 5
+
+
+def test_position_bias_refuses_the_word_tie_as_a_winner():
+    """A missing winner is a tie in position_bias. The literal word is
+    refused, since it names neither output."""
+    frame = pd.DataFrame(
+        [("p0", "x", "y", "x"), ("p1", "x", "y", "tie")],
+        columns=COMPARISON_COLUMNS,
+    )
+    with pytest.raises(ValueError, match="Leave winner empty to record a tie"):
+        position_bias(frame)
+
+
+@pytest.mark.parametrize("missing", [None, np.nan, pd.NA], ids=str)
+def test_judge_validation_refuses_a_missing_slice_label(missing):
+    """The item used to land in a slice of its own with no items, noted as
+    one item."""
+    human = [0, 1, 1, 0, 1, 0]
+    judge = [0, 1, 0, 0, 1, 1]
+    slices = ["a", "a", missing, "b", "b", "b"]
+    with pytest.raises(ValueError, match=re.escape(
+        "slices has no label in 1 of 6 positions, at position 2 counting "
+        "from 0."
+    )):
+        judge_validation(human, judge, slices=slices, n_boot=0)
+
+
+def test_judge_validation_counts_the_missing_slice_labels():
+    with pytest.raises(ValueError, match=re.escape(
+        "slices has no label in 2 of 4 positions, the first at position 1 "
+        "counting from 0."
+    )):
+        judge_validation([0, 1, 1, 0], [0, 1, 0, 0], slices=["a", None, "b", None])
+
+
+def test_judge_validation_keeps_an_empty_string_slice_as_a_label():
+    human = [0, 1, 1, 0, 1, 0, 1, 1]
+    judge = [0, 1, 0, 0, 1, 1, 1, 0]
+    slices = ["", "", "", "", "b", "b", "b", "b"]
+
+    r = judge_validation(human, judge, slices=slices, n_boot=0)
+
+    assert sorted(r.by_slice["slice"]) == ["", "b"]
+    assert r.by_slice["n_items"].sum() == 8
+
+
+def test_judge_validation_refuses_slices_that_mix_text_and_numbers():
+    """'1' and 1 print the same in the summary, so two slices would read as
+    one."""
+    with pytest.raises(ValueError, match=re.escape(
+        "slices must be all text or all non-text labels, got '1' and 1."
+    )):
+        judge_validation(
+            [0, 1, 1, 0], [0, 1, 0, 0], slices=["1", "1", 1, 1], n_boot=0
+        )
+
+
+def test_judge_validation_refuses_slices_that_mix_booleans_and_numbers():
+    """True and 1 are one key in Python, so they would merge without a
+    word."""
+    with pytest.raises(ValueError, match=re.escape(
+        "slices must not mix booleans and numbers, got True and 1."
+    )):
+        judge_validation(
+            [0, 1, 1, 0], [0, 1, 0, 0], slices=[True, True, 1, 1], n_boot=0
+        )
+
+
+def test_judge_validation_without_a_baseline_reads_tie_as_an_ordinary_label():
+    """Tie handling belongs to the baseline coding. Without one, labels are
+    compared as given, so "Tie" and "tie" are two labels."""
+    r = judge_validation(["tie", "a", "b", "a"], ["Tie", "a", "b", "a"], n_boot=0)
+    assert r.accuracy == pytest.approx(0.75)
+    assert r.n_dropped_ties == 0
+
+
+# --------------------------------------------------------------------------
+# 0.7.0, nominal labels are compared as given (EA-003)
+# --------------------------------------------------------------------------
+
+def test_nominal_labels_one_and_zero_one_stay_distinct():
+    """"1" and "01" are two labels at the nominal level. They used to be
+    read as the number 1, so this judge, which disagrees on half the items,
+    came out with no alpha at all."""
+    human = ["1", "01", "1", "01", "1", "01", "1", "1"]
+    judge = ["1", "01", "01", "1", "1", "01", "1", "01"]
+    code = {"1": 0.0, "01": 1.0}
+    expected = kref.alpha(
+        reliability_data=np.vstack(
+            [[code[v] for v in human], [code[v] for v in judge]]
+        ),
+        level_of_measurement="nominal",
+    )
+
+    r = judge_validation(human, judge, n_boot=0)
+
+    assert np.isfinite(r.agreement)
+    assert r.agreement == pytest.approx(expected, abs=1e-12)
+    assert r.accuracy == pytest.approx(5 / 8)
+
+
+def test_nominal_slices_keep_one_and_zero_one_apart():
+    human = ["1", "01", "1", "01"] * 3
+    judge = ["1", "01", "01", "01"] * 3
+    slices = ["s"] * 12
+
+    r = judge_validation(human, judge, slices=slices, n_boot=0)
+
+    row = r.by_slice.iloc[0]
+    assert np.isfinite(row["agreement"])
+    assert row["agreement"] == pytest.approx(r.agreement, abs=1e-12)
+
+
+def test_nominal_numbers_equal_in_value_are_one_category():
+    human = [1, 2, 1, 2, 3, 3]
+    judge = [1.0, 2.0, 2.0, 2.0, 3.0, 3.0]
+    expected = kref.alpha(
+        reliability_data=np.vstack([human, judge]).astype(float),
+        level_of_measurement="nominal",
+    )
+
+    r = judge_validation(human, judge, n_boot=0)
+
+    assert r.agreement == pytest.approx(expected, abs=1e-12)
+    assert r.accuracy == pytest.approx(5 / 6)
+
+
+def test_nominal_text_and_numbers_are_refused():
+    """"1" from one side and 1 from the other cannot be matched up without
+    guessing, so the call is refused."""
+    with pytest.raises(ValueError):
+        judge_validation(["1", "2", "1", "2"], [1, 2, 2, 2], n_boot=0)
+
+
+@pytest.mark.parametrize("level", ["ordinal", "interval"])
+def test_accuracy_reads_labels_the_way_alpha_does(level):
+    """At ordinal and interval levels the labels are read as numbers, so
+    "01" and "1" are the same rating. Accuracy compared the raw strings and
+    called them a mismatch beside an alpha of one."""
+    human = ["1", "2", "3", "1", "2", "3"]
+    judge = ["01", "2", "3", "1", "02", "3"]
+
+    r = judge_validation(human, judge, level=level, n_boot=0)
+
+    assert r.agreement == pytest.approx(1.0)
+    assert r.accuracy == pytest.approx(1.0)
+
+
+# --------------------------------------------------------------------------
+# 0.7.0, n_boot is checked (EA-026)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bad, message", [
+    (-1, "n_boot must be 0 for no interval or a positive whole number, got -1"),
+    (2.5, "n_boot must be a whole number, got 2.5"),
+    (True, "n_boot must be a whole number, got True"),
+])
+def test_judge_validation_refuses_a_bad_n_boot(bad, message):
+    with pytest.raises(ValueError, match=re.escape(message)):
+        judge_validation([0, 1, 1, 0], [0, 1, 0, 0], n_boot=bad)
+
+
+def test_judge_validation_still_takes_zero_resamples():
+    r = judge_validation([0, 1, 1, 0], [0, 1, 0, 0], n_boot=0)
+    assert not r.has_interval
+    assert r.n_boot == 0
+
+
+# --------------------------------------------------------------------------
+# 0.7.0, returned frames share nothing with the caller (EA-029)
+# --------------------------------------------------------------------------
+
+def test_by_slice_is_a_fresh_frame_that_shares_nothing_with_the_input():
+    """The dataclass is frozen at the top level only. by_slice is a pandas
+    frame and stays editable, so each call builds its own, and nothing in it
+    points back at the caller's arrays."""
+    rng = np.random.default_rng(89)
+    human, judge, slices = sliced_data(
+        [("easy", 60, 0.1), ("hard", 60, 0.4)], rng
+    )
+    labels = slices.copy()
+
+    one = judge_validation(human, judge, slices=slices, n_boot=50, seed=1)
+    two = judge_validation(human, judge, slices=slices, n_boot=50, seed=1)
+    assert one.by_slice is not two.by_slice
+
+    one.by_slice.loc[0, "agreement"] = 99.0
+    assert two.by_slice.loc[0, "agreement"] != 99.0
+
+    slices[:] = "renamed"
+    assert set(two.by_slice["slice"]) == set(labels)
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        two.by_slice = pd.DataFrame()
+
+
+def test_judge_validation_leaves_a_series_input_alone():
+    human = pd.Series([1, 0, 1, 0] * 10, index=range(100, 140))
+    judge = pd.Series([1, 1, 1, 0] * 10, index=range(100, 140))
+    slices = pd.Series(["a", "b"] * 20, index=range(100, 140))
+    before = (human.copy(), judge.copy(), slices.copy())
+
+    judge_validation(human, judge, slices=slices, n_boot=20, seed=1)
+
+    pd.testing.assert_series_equal(human, before[0])
+    pd.testing.assert_series_equal(judge, before[1])
+    pd.testing.assert_series_equal(slices, before[2])
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 2. The shared item bootstrap withholds a one-point interval
+#
+# judge_validation resamples items through the same bootstrap as
+# rater_agreement. When every item carries the same two labels, whichever
+# side gave which, every resample is the same data and the interval is one
+# point. It printed as "CI: -0.917 to -0.917" and the band sentence placed
+# that point below the conventional floor as if it were measured.
+# --------------------------------------------------------------------------
+
+JUDGE_NO_SPREAD = (
+    "There is no interval on that alpha. Every item carries the same two "
+    "labels, whichever side gave which, so every resample is the same data "
+    "and there is no spread to measure."
+)
+
+
+@pytest.mark.parametrize("level", LEVELS)
+def test_judge_interval_is_withheld_when_every_item_carries_the_same_labels(level):
+    human = [1, 3] * 6
+    judge = [3, 1] * 6
+    expected = slow_alpha(to_long(np.array([human, judge], dtype=float)), level)
+    r = judge_validation(human, judge, level=level, n_boot=400, seed=1)
+    assert r.agreement == pytest.approx(expected, abs=1e-12)
+    assert np.isnan(r.ci_low) and np.isnan(r.ci_high)
+    assert not r.has_interval
+    assert r.identical_items is True
+    assert (r.n_boot, r.n_boot_usable) == (400, 0)
+    text = r.summary()
+    assert JUDGE_NO_SPREAD in text
+    assert "CI" not in text
+    assert "left it undefined" not in text
+
+
+def test_judge_interval_is_drawn_once_one_item_differs():
+    """Guard. One item with other labels makes the resamples differ."""
+    human = [1, 3] * 6 + [1]
+    judge = [3, 1] * 6 + [1]
+    r = judge_validation(human, judge, n_boot=400, seed=1)
+    assert r.identical_items is False
+    assert r.has_interval
+    assert r.ci_low < r.ci_high
+    assert JUDGE_NO_SPREAD not in r.summary()
+
+
+def test_a_slice_where_every_item_carries_the_same_labels_has_no_interval():
+    """The slice table goes through the same bootstrap, so a slice whose
+    items all carry the same labels gets NaN bounds, and the other slice
+    keeps its interval."""
+    rng = np.random.default_rng(8)
+    varied_h = list(rng.choice([1, 2, 3], size=20))
+    varied_j = list(rng.choice([1, 2, 3], size=20))
+    human = [1, 3] * 6 + varied_h
+    judge = [3, 1] * 6 + varied_j
+    slices = ["same"] * 12 + ["varied"] * 20
+    r = judge_validation(human, judge, slices=slices, n_boot=300, seed=2)
+    table = r.by_slice.set_index("slice")
+    same = table.loc["same"]
+    expected = slow_alpha(to_long(np.array([[1, 3] * 6, [3, 1] * 6], dtype=float)), "nominal")
+    assert same["agreement"] == pytest.approx(expected, abs=1e-12)
+    assert np.isnan(same["ci_low"]) and np.isnan(same["ci_high"])
+    varied = table.loc["varied"]
+    assert varied["ci_low"] < varied["ci_high"]
+
+
+def test_a_judge_result_built_without_the_new_field_reads_as_before():
+    """identical_items was added in 0.7.0 at the end with a default of
+    False, so a result built by hand keeps its old head."""
+    r = JudgeValidation(
+        agreement=0.4,
+        ci_low=float("nan"),
+        ci_high=float("nan"),
+        accuracy=0.7,
+        n_items=10,
+        n_dropped=0,
+        level="nominal",
+        by_slice=pd.DataFrame(),
+        n_boot=100,
+        n_boot_usable=50,
+    )
+    assert r.identical_items is False
+    text = r.summary()
+    assert "50 of 100 resamples left it undefined" in text
+    assert JUDGE_NO_SPREAD not in text
+
+
+@pytest.mark.parametrize("level", ["ordinal", "interval"])
+@pytest.mark.parametrize("bad", [np.inf, -np.inf, "inf"], ids=["inf", "minus-inf", "string-inf"])
+def test_judge_refuses_non_finite_labels_at_the_ordered_levels(level, bad):
+    """judge_validation codes labels through the same path as
+    rater_agreement, so the non-finite refusal reaches it too."""
+    human = [1.0, 2.0, 3.0, 2.0, 1.0, 3.0]
+    judge = [1.0, 2.0, 2.0, bad, 1.0, 3.0]
+    with pytest.raises(ValueError) as refused:
+        judge_validation(human, judge, level=level, n_boot=50, seed=0)
+    assert f"must be finite numbers at level={level!r}" in str(refused.value)
+
+
+# --------------------------------------------------------------------------
+# Wave 3 item 7. A slice whose interval is withheld says why.
+#
+# A slice whose items all carry the same two labels gets NaN bounds, since
+# every resample of it is the same data. Its note was empty, so a reader of
+# the table could not tell that case from a slice nobody resampled.
+# --------------------------------------------------------------------------
+
+NOTE_SLICE_IDENTICAL = (
+    "every item carries the same two labels, whichever side gave which, so "
+    "every resample would be the same data and no interval is drawn"
+)
+
+
+def _slices_with_one_identical(n_boot):
+    rng = np.random.default_rng(8)
+    varied_h = list(rng.choice([1, 2, 3], size=20))
+    varied_j = list(rng.choice([1, 2, 3], size=20))
+    human = [1, 3] * 6 + varied_h
+    judge = [3, 1] * 6 + varied_j
+    slices = ["same"] * 12 + ["varied"] * 20
+    r = judge_validation(human, judge, slices=slices, n_boot=n_boot, seed=2)
+    return r.by_slice.set_index("slice")
+
+
+def test_a_slice_with_identical_items_says_why_it_has_no_interval():
+    table = _slices_with_one_identical(300)
+    same = table.loc["same"]
+    assert np.isnan(same["ci_low"]) and np.isnan(same["ci_high"])
+    assert same["note"] == NOTE_SLICE_IDENTICAL
+    assert table.loc["varied", "note"] == ""
+
+
+def test_the_identical_items_note_does_not_depend_on_the_resample_count():
+    """The note describes the slice, as identical_items describes the whole
+    result even when no interval was asked for."""
+    table = _slices_with_one_identical(0)
+    assert table.loc["same", "note"] == NOTE_SLICE_IDENTICAL
+
+
+def test_the_earlier_slice_notes_still_win():
+    """One item is too few whatever else holds, and a slice where both
+    sides used one label keeps its own note, though its items are also all
+    alike."""
+    human = [1, 1, 1, 2, 1, 3, 2]
+    judge = [1, 1, 1, 2, 2, 3, 1]
+    slices = ["one-label"] * 3 + ["single"] + ["varied"] * 3
+    table = judge_validation(
+        human, judge, slices=slices, n_boot=50, seed=0
+    ).by_slice.set_index("slice")
+    assert table.loc["one-label", "note"] == NOTE_SLICE_NO_VARIANCE
+    assert table.loc["single", "note"] == NOTE_SLICE_ONE_ITEM
+    assert NOTE_SLICE_IDENTICAL not in {NOTE_SLICE_ONE_ITEM,
+                                        NOTE_SLICE_NO_VARIANCE}
+
+
+# --------------------------------------------------------------------------
+# Wave 3 item 8. No "No ... model:" form in a length summary.
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("judge, lengths, human", [
+    ([1], [[10, 5]], None),
+    ([1, 0], [[10, 5], [6, 5]], [1, 1]),
+    ([1, 0, 1, 0], [[6, 5]] * 4, [1, 0, 0, 0]),
+    ([1, 1, 1], [[4, 5], [5, 5], [6, 5]], [1, 1, 1]),
+], ids=["one-outcome", "two-pairs", "no-length-variation", "no-disagreement"])
+def test_a_missing_length_model_is_said_in_plain_sentences(judge, lengths,
+                                                            human):
+    r = length_bias(judge, lengths, human_preferences=human)
+    text = r.summary()
+    assert not re.search(r"No (judge preference|disagreement) model:", text)
+    assert "No interval:" not in text
+    if np.isnan(r.coefficient):
+        assert text.startswith(
+            f"No judge preference model was fitted ({r.n} "
+        )
+        assert r.note[:1].upper() + r.note[1:] + "." in text
+
+
+def test_a_length_result_built_without_a_note_reads_cleanly():
+    """A result built by hand may carry no note. The summary then has no
+    empty sentence."""
+    r = length_bias([1], [[10, 5]])
+    import dataclasses
+
+    text = dataclasses.replace(r, note="").summary()
+    assert ". ." not in text
+    assert text.startswith(
+        "No judge preference model was fitted (1 pair). The judge picked"
+    )
+
+
+# --------------------------------------------------------------------------
+# Wave 3 item 10. A label refusal names the side the labels came from.
+#
+# judge_validation codes its labels through the long frame rater_agreement
+# reads, so the non-finite and empty-string refusals named 'rating'. The
+# caller passed human and judge.
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("level", ["ordinal", "interval"])
+@pytest.mark.parametrize("side", ["human", "judge"])
+def test_a_non_finite_label_refusal_names_its_side(level, side):
+    good = [1.0, 2.0, 3.0, 2.0, 1.0, 3.0]
+    bad = [1.0, 2.0, 2.0, np.inf, 1.0, 3.0]
+    human, judge = (bad, good) if side == "human" else (good, bad)
+    with pytest.raises(ValueError) as refused:
+        judge_validation(human, judge, level=level, n_boot=50, seed=0)
+    assert str(refused.value) == (
+        f"{side} must be finite numbers at level={level!r}, got 1 label "
+        f"that reads as infinite or NaN, the first inf (float). An infinite "
+        f"or NaN value is not a point on any rating scale. Fix or drop those "
+        f"labels. Use None or NaN for a missing label, and it will be left "
+        f"out."
+    )
+
+
+@pytest.mark.parametrize("level", ["nominal", "ordinal", "interval"])
+@pytest.mark.parametrize("side", ["human", "judge"])
+def test_an_empty_string_label_refusal_names_its_side(level, side):
+    good = ["1", "2", "3", "2", "1", "3"]
+    bad = ["1", "2", "", "2", "", "3"]
+    human, judge = (bad, good) if side == "human" else (good, bad)
+    with pytest.raises(ValueError) as refused:
+        judge_validation(human, judge, level=level, n_boot=50, seed=0)
+    assert str(refused.value) == (
+        f"{side} must not be an empty string, got '' in 2 labels. Use None "
+        f"or NaN for a missing label, and it will be left out."
+    )
+
+
+def test_labels_that_mix_across_the_two_sides_name_both():
+    """Each side alone is fine. Together they mix text and numbers, which
+    nominal labels cannot settle without guessing."""
+    with pytest.raises(ValueError) as refused:
+        judge_validation(["a", "b"] * 5, [1, 2] * 5, n_boot=50, seed=0)
+    assert str(refused.value).startswith(
+        "human and judge must not mix strings with other values at "
+        "level='nominal', got 'a' (str) and 1 (int)."
+    )
+
+
+def test_rater_agreement_still_names_the_rating_column():
+    """Guard. The shared coder keeps its rater_agreement wording."""
+    from evalaudit import rater_agreement
+
+    df = pd.DataFrame({
+        "item_id": [0, 0, 1, 1, 2, 2],
+        "rater_id": ["a", "b"] * 3,
+        "rating": [1.0, 2.0, np.inf, 1.0, 2.0, 2.0],
+    })
+    with pytest.raises(ValueError) as refused:
+        rater_agreement(df, level="interval", seed=0)
+    assert str(refused.value).startswith(
+        "rating must be finite numbers at level='interval', got 1 rating "
+        "that reads as infinite or NaN"
+    )
+    assert str(refused.value).endswith(
+        "Fix or drop those rows. Use None or NaN for a missing rating, and "
+        "it will be left out."
+    )
+
+
+# --------------------------------------------------------------------------
+# Wave 3 item 5. A judge interval with no width says so.
+#
+# A judge that matches the humans on every item gives every resample alpha
+# 1.000, so the interval is 1.000 to 1.000. The summary used to read that
+# as the whole interval sitting above 0.800.
+# --------------------------------------------------------------------------
+
+def test_a_judge_that_matches_every_label_says_its_interval_has_no_width():
+    labels = [1, 2, 3, 1, 2, 3, 1, 2, 3, 2]
+    r = judge_validation(labels, labels, n_boot=300, seed=0)
+    assert (r.ci_low, r.ci_high) == (1.0, 1.0)
+    assert r.n_boot_usable == r.n_boot
+    assert r.summary() == (
+        "Judge and human agree at alpha 1.000 (95% CI: 1.000 to 1.000, "
+        "nominal, 10 items). Plain accuracy is 100.0%. Every resample gave "
+        "alpha 1.000, so the interval has no width and does not measure "
+        "sampling error. A perfect record on 10 items is still consistent "
+        "with some disagreement on items like these. The point estimate "
+        "sits above 0.800, the conventional bar for treating coded data as "
+        "reliable. This interval cannot show how far below 1.000 agreement "
+        "could fall on more items. These lines were set for human coders, "
+        "and how closely a judge has to agree depends on the decision it is "
+        "used for. Calling judge_validation with a human_baseline measures "
+        "the judge against a second human instead."
+    )
+
+
+def test_a_hand_built_judge_interval_with_no_width_below_one_says_so():
+    r = JudgeValidation(
+        agreement=0.5, ci_low=0.4, ci_high=0.4, accuracy=0.7, n_items=30,
+        n_dropped=0, level="nominal", by_slice=pd.DataFrame(),
+        n_boot=200, n_boot_usable=200,
+    )
+    text = r.summary()
+    assert (
+        "The interval has no width, because the resamples at both of its "
+        "ends gave alpha 0.400. An interval with no width does not measure "
+        "sampling error. The whole interval sits below 0.667"
+    ) in text
+    assert "perfect record" not in text
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 3b, E2E-08. A judge and humans with no label in common.
+#
+# The humans write '1' and '0' and the judge writes '01' and '00'. At the
+# nominal level labels are compared as given, so those are four labels,
+# plain accuracy is 0.0% and alpha is negative. That is an encoding
+# signal, and the summary says so before anything is read as disagreement
+# over the rubric.
+# --------------------------------------------------------------------------
+
+JUDGE_NO_LABEL_IN_COMMON = (
+    "The judge and the humans used no label in common, so no item could "
+    "match. That usually means the two sides wrote the same grade in "
+    "different ways, such as '1' and '01'. Check how each side wrote the "
+    "labels before reading this as disagreement over the rubric."
+)
+
+
+def test_a_judge_with_no_label_in_common_is_pointed_at_the_encoding():
+    r = judge_validation(["1", "0"] * 30, ["01", "00"] * 30, seed=0)
+    assert r.n_shared_labels == 0
+    assert r.accuracy == 0.0
+    assert r.summary() == (
+        "Judge and human agree at alpha -0.322 (95% CI: -0.363 to -0.322, "
+        "nominal, 60 items). Plain accuracy is 0.0%. "
+        + JUDGE_NO_LABEL_IN_COMMON + " The whole interval sits below 0.667, "
+        "the conventional floor for drawing any conclusion from coded data. "
+        "These lines were set for human coders, and how closely a judge has "
+        "to agree depends on the decision it is used for. Calling "
+        "judge_validation with a human_baseline measures the judge against "
+        "a second human instead."
+    )
+
+
+def test_no_label_in_common_is_said_with_no_interval_too():
+    r = judge_validation(["pass", "fail"] * 10, ["PASS", "FAIL"] * 10, n_boot=0)
+    assert r.n_shared_labels == 0
+    assert JUDGE_NO_LABEL_IN_COMMON in r.summary()
+
+
+def test_the_same_spellings_read_as_numbers_are_shared_labels():
+    """At the ordinal level '1' and '01' are both 1, so the judge matches
+    every label and nothing about encoding is said."""
+    r = judge_validation(["1", "0"] * 30, ["01", "00"] * 30, level="ordinal", seed=0)
+    assert r.n_shared_labels == 2
+    assert "label in common" not in r.summary()
+
+
+def test_a_judge_that_shares_one_label_gets_no_encoding_sentence():
+    human = ["pass", "fail"] * 20
+    judge = ["pass", "FAIL"] * 20
+    r = judge_validation(human, judge, seed=0)
+    assert r.n_shared_labels == 1
+    assert "label in common" not in r.summary()
+
+
+def test_a_hand_built_judge_result_does_not_claim_a_label_count():
+    r = JudgeValidation(
+        agreement=-0.3, ci_low=-0.4, ci_high=-0.2, accuracy=0.0, n_items=30,
+        n_dropped=0, level="nominal", by_slice=pd.DataFrame(),
+        n_boot=200, n_boot_usable=200,
+    )
+    assert r.n_shared_labels is None
+    assert "label in common" not in r.summary()
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 3b, E2E-12 (i). Labels passed as one string are refused, the
+# way scores refuse one. judge_validation("xyxy", "xyyy") used to read each
+# string as four one-character labels and report alpha 0.533 on 4 items.
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("human, judge, side, kind", [
+    ("xyxy", "xyyy", "human", "str"),
+    (["x", "y", "x", "y"], "xyyy", "judge", "str"),
+    (b"xy", ["x", "y"], "human", "bytes"),
+    (["x", "y"], 7, "judge", "int"),
+])
+def test_labels_given_as_one_value_are_refused(human, judge, side, kind):
+    with pytest.raises(ValueError) as refused:
+        judge_validation(human, judge)
+    assert str(refused.value) == (
+        f"{side} must be one-dimensional, one label per item, got a single "
+        f"value of type {kind}. Pass a list or array with one label for each "
+        f"item"
+    )
+
+
+def test_labels_in_lists_arrays_and_series_are_still_read():
+    human = ["x", "y", "x", "y", "x", "x"]
+    judge = ["x", "y", "y", "y", "x", "x"]
+    expected = judge_validation(human, judge, seed=1).agreement
+    for wrap in (list, tuple, np.array, pd.Series):
+        assert judge_validation(wrap(human), wrap(judge), seed=1).agreement == expected
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 5. A NaN of any float width is a missing label (INP-01).
+# float32, float16 and longdouble NaN used to be counted as a label. The
+# missing item was kept, its code indexed the last category, and alpha came
+# out 0.808 on 10 items where float64 gives 0.779 on 9.
+# --------------------------------------------------------------------------
+
+NAN_HUMAN = [1, 0, None, 1, 0, 1, 0, 0, 1, 1]
+NAN_JUDGE = [1, 0, 0, 1, 0, 1, 0, 1, 1, 1]
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.longdouble])
+def test_a_nan_of_any_float_width_sets_the_item_aside(dtype):
+    human = np.array(
+        [np.nan if v is None else v for v in NAN_HUMAN], dtype=dtype
+    )
+    r = judge_validation(human, NAN_JUDGE, n_boot=0)
+    kept = [k for k, v in enumerate(NAN_HUMAN) if v is not None]
+    reference = kref.alpha(
+        reliability_data=np.array(
+            [[NAN_HUMAN[k] for k in kept], [NAN_JUDGE[k] for k in kept]],
+            dtype=float,
+        ),
+        level_of_measurement="nominal",
+    )
+    assert (r.n_items, r.n_dropped) == (9, 1)
+    assert r.agreement == pytest.approx(reference, abs=1e-12)
+    assert r.accuracy == pytest.approx(8 / 9)
+
+
+def test_a_float32_nan_is_set_aside_inside_each_slice():
+    human = np.array(
+        [np.nan if v is None else v for v in NAN_HUMAN], dtype=np.float32
+    )
+    r = judge_validation(
+        human, NAN_JUDGE, slices=["a"] * 5 + ["b"] * 5, n_boot=200, seed=0
+    )
+    row = r.by_slice.set_index("slice").loc["a"]
+    # Slice a keeps items 0, 1, 3 and 4, and the judge matches on all four.
+    assert row["n_items"] == 4
+    assert row["accuracy"] == 1.0
+    assert row["agreement"] == pytest.approx(1.0)
+
+
+def test_a_float32_nan_judge_label_has_no_label_in_the_baseline():
+    ids = ["i0", "i1", "i2", "i3"]
+    frame = pd.DataFrame(
+        [(i, i, r, v) for i, v in zip(ids, ["x", "y", "x", "y"])
+         for r in ("r1", "r2")],
+        columns=["item_id", "cluster_id", "rater_id", "rating"],
+    )
+    judge = np.empty(4, dtype=object)
+    judge[:] = ["x", "y", np.float32("nan"), "y"]
+    r = judge_validation(
+        ["x", "y", "x", "y"], judge, item_ids=ids, human_baseline=frame,
+        ties="category", n_boot=0,
+    )
+    assert r.baseline_n_no_judge_label == 1
+    assert r.baseline_n_items == 3
+    assert (r.n_items, r.n_dropped) == (3, 1)
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 5. Every label argument is one label per item, read one way
+# (INP-02, INP-06, INP-12, INP-13). A dict was read as its keys, so two dicts
+# that disagree on every item scored alpha 1.0. A one-column frame was read
+# as its column name. A set of item ids scrambled the baseline differently
+# in each process. A bare string was split into characters for slices, and
+# nested slice labels gave a message that contradicted itself.
+# --------------------------------------------------------------------------
+
+ONE_LABEL = "must be one-dimensional, one label per item, got"
+
+DISAGREE_HUMAN = {
+    "q1": "pass", "q2": "fail", "q3": "pass", "q4": "fail", "q5": "pass",
+    "q6": "fail",
+}
+DISAGREE_JUDGE = {k: ("fail" if v == "pass" else "pass")
+                  for k, v in DISAGREE_HUMAN.items()}
+
+
+@pytest.mark.parametrize("side", ["human", "judge"])
+def test_a_mapping_of_labels_is_refused(side):
+    args = {"human": DISAGREE_HUMAN, "judge": DISAGREE_JUDGE}
+    if side == "judge":
+        args["human"] = list(DISAGREE_HUMAN.values())
+    with pytest.raises(ValueError) as refused:
+        judge_validation(args["human"], args["judge"], n_boot=0)
+    assert str(refused.value) == (
+        f"{side} {ONE_LABEL} a dict. Python reads a mapping as its keys, which "
+        f"are not the labels. Pass the labels in item order, as a list or as "
+        f"pd.Series(mapping)"
+    )
+
+
+def test_the_same_labels_as_series_score_the_disagreement():
+    """The advice in the refusal works. The true alpha is the hand formula
+    for two raters who disagree on all six items with three of each label,
+    1 - 11 * 6 / (6 * 6) = -0.833."""
+    r = judge_validation(
+        pd.Series(DISAGREE_HUMAN), pd.Series(DISAGREE_JUDGE), n_boot=0
+    )
+    assert r.accuracy == 0.0
+    assert r.agreement == pytest.approx(1 - 11 * 6 / 36)
+
+
+def test_a_one_column_frame_of_labels_is_refused():
+    frame = pd.DataFrame({"a": ["pass", "fail"] * 3})
+    with pytest.raises(ValueError) as refused:
+        judge_validation(frame, ["pass", "fail"] * 3, n_boot=0)
+    assert str(refused.value) == (
+        f"human {ONE_LABEL} a DataFrame of shape (6, 1). Pass the one column "
+        f"that holds the labels, such as df['label']"
+    )
+
+
+SET_REFUSAL = (
+    "{side} " + ONE_LABEL + " a {kind}. A set has no order, so it cannot say "
+    "which item each label belongs to. Pass a list in item order"
+)
+
+
+@pytest.mark.parametrize("kind", [set, frozenset])
+def test_labels_given_as_a_set_are_refused(kind):
+    with pytest.raises(ValueError) as refused:
+        judge_validation(kind(["a", "b", "c"]), ["a", "b", "c"], n_boot=0)
+    assert str(refused.value) == SET_REFUSAL.format(
+        side="human", kind=kind.__name__
+    )
+
+
+def test_item_ids_given_as_a_set_are_refused():
+    ids = [f"i{k}" for k in range(8)]
+    labels = ["A", "B", "A", "A", "B", "B", "A", "B"]
+    frame = pd.DataFrame(
+        [(i, i, r, v) for i, v in zip(ids, labels) for r in ("r1", "r2")],
+        columns=["item_id", "cluster_id", "rater_id", "rating"],
+    )
+    with pytest.raises(ValueError) as refused:
+        judge_validation(
+            labels, list(labels), item_ids=set(ids), human_baseline=frame,
+            ties="category", n_boot=0,
+        )
+    assert str(refused.value) == SET_REFUSAL.format(side="item_ids", kind="set")
+
+
+@pytest.mark.parametrize("slices, message", [
+    ("ababababab",
+     f"slices {ONE_LABEL} a single value of type str. Pass a list or array "
+     f"with one label for each item"),
+    (3,
+     f"slices {ONE_LABEL} a single value of type int. Pass a list or array "
+     f"with one label for each item"),
+    ([[1], [2]] * 5,
+     f"slices {ONE_LABEL} a list of length 1 at position 0. Give each item "
+     f"one label"),
+    (np.array([["a"]] * 10),
+     f"slices {ONE_LABEL} an array of shape (10, 1). Nothing here can tell "
+     f"which axis holds the items, so pass one label per item"),
+], ids=["string", "int", "nested", "two-dimensional"])
+def test_slices_that_are_not_one_label_per_item_are_refused(slices, message):
+    human = [1, 0, 1, 1, 0, 1, 0, 0, 1, 1]
+    judge = [1, 0, 0, 1, 0, 1, 0, 1, 1, 1]
+    with pytest.raises(ValueError) as refused:
+        judge_validation(human, judge, slices=slices, n_boot=0)
+    assert str(refused.value) == message
+
+
+def test_tuple_slice_labels_are_one_label_each():
+    human = [1, 0, 1, 1, 0, 1, 0, 0, 1, 1]
+    judge = [1, 0, 0, 1, 0, 1, 0, 1, 1, 1]
+    tuples = [("a", 1), ("b", 2)] * 5
+    named = ["a1", "b2"] * 5
+    by_tuple = judge_validation(human, judge, slices=tuples, n_boot=0).by_slice
+    by_name = judge_validation(human, judge, slices=named, n_boot=0).by_slice
+    assert sorted(by_tuple["slice"]) == [("a", 1), ("b", 2)]
+    assert by_tuple["agreement"].tolist() == by_name["agreement"].tolist()
+    assert by_tuple["n_items"].tolist() == [5, 5]
+
+
+def test_two_dimensional_labels_are_refused_with_their_shape():
+    with pytest.raises(ValueError) as refused:
+        judge_validation(np.ones((10, 1)), np.ones((10, 1)), n_boot=0)
+    assert str(refused.value) == (
+        f"human {ONE_LABEL} an array of shape (10, 1). Nothing here can tell "
+        f"which axis holds the items, so pass one label per item"
+    )
+
+
+@pytest.mark.parametrize("level", LEVELS)
+def test_generator_labels_are_read_once_and_give_the_list_result(level):
+    human = [1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 2, 3]
+    judge = [1, 2, 3, 4, 4, 1, 2, 3, 5, 5, 2, 3]
+    from_lists = judge_validation(human, judge, level=level, n_boot=0)
+    from_generators = judge_validation(
+        (x for x in human), (x for x in judge), level=level, n_boot=0
+    )
+    assert from_generators.agreement == from_lists.agreement
+    assert from_generators.n_items == 12
+
+
+def test_preferences_given_as_a_string_are_refused():
+    with pytest.raises(ValueError) as refused:
+        length_bias("ABABAB", [[1, 2]] * 6)
+    assert str(refused.value) == (
+        f"preferences {ONE_LABEL} a single value of type str. Pass a list or "
+        f"array with one label for each item"
+    )
+
+
+def test_two_dimensional_preferences_are_refused():
+    with pytest.raises(ValueError) as refused:
+        length_bias([[1, 0]] * 6, [[1, 2]] * 6)
+    assert str(refused.value) == (
+        f"preferences {ONE_LABEL} a list of length 2 at position 0. Give each "
+        f"item one label"
+    )
+
+
+def test_human_preferences_given_as_a_dict_are_refused():
+    with pytest.raises(ValueError, match=r"^human_preferences must be one-"):
+        length_bias([1, 0] * 3, [[1, 2]] * 6, human_preferences={0: 1, 1: 0})
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 5. Booleans are picks in length_bias, whatever holds them
+# (INP-11). A numpy or nullable boolean column was refused, with a message
+# that listed only 0 and 1 and 'A' and 'B', while a list of Python booleans
+# was read as 0 and 1.
+# --------------------------------------------------------------------------
+
+LENGTHS_SIX = [[100, 50], [80, 120], [200, 210], [90, 300], [150, 40], [60, 70]]
+PICKS_SIX = [True, False, True, False, True, False]
+
+
+@pytest.mark.parametrize("wrap", [
+    list,
+    np.array,
+    lambda v: pd.Series(v, dtype="boolean"),
+    lambda v: pd.Series(v, dtype=bool),
+], ids=["python", "numpy", "nullable", "pandas"])
+def test_boolean_picks_read_as_one_and_zero_in_every_container(wrap):
+    as_ints = length_bias([int(v) for v in PICKS_SIX], LENGTHS_SIX)
+    r = length_bias(wrap(PICKS_SIX), LENGTHS_SIX)
+    assert r.longer_rate == as_ints.longer_rate
+    assert r.status == as_ints.status
+    assert r.n == 6
+
+
+def test_the_preference_refusal_names_booleans():
+    with pytest.raises(ValueError) as refused:
+        length_bias(["x", "y"] * 3, LENGTHS_SIX)
+    assert "True and False" in str(refused.value)
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 5. No item left with a label from both sides is too little
+# data, so audit can report it and keep the rest of the report (API-6).
+# --------------------------------------------------------------------------
+
+def test_no_item_with_two_labels_is_insufficient_data():
+    from evalaudit import InsufficientDataError
+
+    with pytest.raises(InsufficientDataError) as refused:
+        judge_validation([None] * 6, [1, 0, 1, 1, 0, 1], n_boot=0)
+    assert str(refused.value) == "no item carries a label from both sides"
+
+
+def test_audit_keeps_its_other_findings_when_no_judge_item_has_two_labels():
+    from evalaudit import audit
+
+    scores = {"new": [1, 0, 1, 1, 0, 1, 1, 1] * 5,
+              "old": [0, 0, 1, 0, 0, 1, 0, 1] * 5}
+    r = audit(
+        scores=scores,
+        judge={"human": [None] * 6, "judge": [1, 0, 1, 1, 0, 1]},
+        config={"seed": 0, "paired": True},
+    )
+    checks = [f.check for f in r.findings]
+    assert "judge" in r.unanswered
+    assert "compare" in checks
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 5. Numeric labels with nothing in common get advice that fits
+# numbers (DOCS-3). The '1' and '01' example cannot happen when both sides
+# wrote numbers, since numbers equal in value are one label.
+# --------------------------------------------------------------------------
+
+def test_numeric_labels_with_nothing_shared_point_at_the_scale():
+    r = judge_validation(
+        [4 + i % 2 for i in range(30)], [1 + i % 2 for i in range(30)], seed=0
+    )
+    assert r.n_shared_labels == 0
+    text = r.summary()
+    assert "'01'" not in text
+    assert (
+        " The judge and the humans used no label in common, so no item could "
+        "match. The labels are numbers, so the two sides used different "
+        "parts of the scale, such as 1 and 2 against 4 and 5. Check that both "
+        "sides used the same scale before reading this as disagreement over "
+        "the rubric."
+    ) in text
+
+
+def test_text_labels_with_nothing_shared_still_point_at_the_spelling():
+    r = judge_validation(["1", "2"] * 15, ["01", "02"] * 15, seed=0)
+    assert r.n_shared_labels == 0
+    assert "such as '1' and '01'" in r.summary()
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 5. Interval labels a rounding error apart are one value, and
+# interval alpha does not depend on the unit (STATS-03, INP-16).
+# --------------------------------------------------------------------------
+
+def test_interval_labels_a_rounding_error_apart_are_one_value():
+    human = [0.3] * 40
+    judge = [0.1 + 0.2 if i % 13 == 0 else 0.3 for i in range(40)]
+    r = judge_validation(human, judge, level="interval", n_boot=0)
+    exact = judge_validation(human, [0.3] * 40, level="interval", n_boot=0)
+    assert np.isnan(r.agreement) and np.isnan(exact.agreement)
+    assert r.accuracy == exact.accuracy == 1.0
+    assert r.summary().replace(" ", "") == exact.summary().replace(" ", "")
+
+
+@pytest.mark.parametrize("scale", [1e-200, 1e-170, 1e150, 1e200])
+def test_interval_agreement_does_not_depend_on_the_unit(scale):
+    human = np.array([1.0, 2.0, 3.0, 1.0, 3.0, 2.0])
+    judge = np.array([1.0, 2.0, 2.0, 1.0, 3.0, 3.0])
+    reference = kref.alpha(
+        reliability_data=np.vstack([human, judge]),
+        level_of_measurement="interval",
+    )
+    r = judge_validation(human * scale, judge * scale, level="interval",
+                         n_boot=0)
+    assert r.agreement == pytest.approx(reference, rel=1e-9)
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 5. A summary says when the interval's tails hold fewer than one
+# resample each (AUD-C8, INP-07 module side).
+# --------------------------------------------------------------------------
+
+THIN_TAILS_10 = (
+    " 10 resamples leave fewer than one in each tail of a 95% interval, so "
+    "the bounds sit at or near the most extreme resamples drawn and do not "
+    "estimate a 95% interval. Use at least 40 resamples, and 1000 or more for "
+    "anything you report."
+)
+
+
+def test_a_judge_interval_from_ten_resamples_says_its_tails_are_empty():
+    rng = np.random.default_rng(3)
+    human, judge = judge_and_human(60, 0.2, rng)
+    thin = judge_validation(human, judge, n_boot=10, seed=1)
+    enough = judge_validation(human, judge, n_boot=40, seed=1)
+    assert thin.has_interval and enough.has_interval
+    assert THIN_TAILS_10 in thin.summary()
+    assert "fewer than one in each tail" not in enough.summary()
+
+
+def test_judge_interval_matches_the_jackknife_one_on_a_large_sample():
+    """A level check that does not depend on a coverage band (TESTS-1). The
+    coverage test passes a 99% and a 90% interval. On 3,000 items the
+    bootstrap interval should sit within a quarter of a standard error of
+    alpha plus or minus 1.96 jackknife standard errors, with alpha written
+    out from its definition in test_agreement.py. A 99% interval is 0.62
+    standard errors off and a 90% one 0.32."""
+    from scipy import stats as sp_stats
+    from tests.test_agreement import two_rater_alpha_jackknife
+
+    rng = np.random.default_rng(467)
+    human, judge = judge_and_human(3000, 0.25, rng)
+    estimate, se = two_rater_alpha_jackknife(human, judge)
+    r = judge_validation(human, judge, n_boot=4000, seed=19)
+    z = sp_stats.norm.ppf(0.975)
+    assert r.agreement == pytest.approx(estimate, abs=1e-12)
+    assert r.ci_low == pytest.approx(estimate - z * se, abs=0.25 * se)
+    assert r.ci_high == pytest.approx(estimate + z * se, abs=0.25 * se)
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 5. A position check whose exact test cannot reject at any
+# outcome says so, and its status says so (AUD-C7). Five of five judgements
+# to position A gives p = 0.0625, so at 95% no outcome of five can clear a
+# half, and the summary used to read like a test that ran and found nothing.
+# --------------------------------------------------------------------------
+
+def _one_way(n):
+    return pd.DataFrame(
+        [(i, f"x{i}", f"y{i}", f"x{i}") for i in range(n)],
+        columns=["pair_id", "option_a", "option_b", "winner"],
+    )
+
+
+def _smallest_testable(confidence):
+    """The fewest judgements at which n of n to one side rejects a half,
+    from scipy's exact binomial test."""
+    from scipy import stats as sp_stats
+
+    n = 1
+    while sp_stats.binomtest(n, n, 0.5).pvalue >= 1 - confidence:
+        n += 1
+    return n
+
+
+@pytest.mark.parametrize("confidence", [0.9, 0.95, 0.99])
+def test_the_position_check_knows_when_no_outcome_can_reject(confidence):
+    need = _smallest_testable(confidence)
+    short = position_bias(_one_way(need - 1), confidence=confidence)
+    enough = position_bias(_one_way(need), confidence=confidence)
+    assert short.status == "too_few_to_test"
+    assert enough.status == "tested"
+    assert not short.has_position_effect
+    assert enough.has_position_effect
+
+
+def test_five_of_five_says_the_check_could_not_test_position():
+    r = position_bias(_one_way(5))
+    assert r.status == "too_few_to_test"
+    text = r.summary()
+    assert (
+        " At 5 judgements no outcome can clear 50% at 95%. If every one went "
+        "to one position, the exact binomial test would give p=0.0625, and it "
+        "needs at least 6 decisive judgements to reject a half. So this check "
+        "could not test position. That does not mean the judge ignores "
+        "position."
+    ) in text
+    assert "The interval includes 50%" not in text
+
+
+def test_the_too_few_sentence_counts_one_judgement_in_the_singular():
+    text = position_bias(_one_way(1)).summary()
+    assert " At 1 judgement no outcome can clear 50% at 95%." in text
+
+
+def test_few_flips_in_a_both_orders_study_cannot_test_direction():
+    rows = []
+    for i in range(10):
+        a, b = f"x{i}", f"y{i}"
+        if i < 3:
+            # Flipped toward whatever was shown first.
+            rows += [(i, a, b, a), (i, b, a, b)]
+        else:
+            rows += [(i, a, b, a), (i, b, a, a)]
+    r = position_bias(pd.DataFrame(
+        rows, columns=["pair_id", "option_a", "option_b", "winner"]
+    ))
+    assert r.design == "both_orders"
+    assert (r.n_decisive, r.n_a_wins) == (3, 3)
+    assert r.status == "too_few_to_test"
+    assert (
+        " At 3 flips no outcome can clear 50% at 95%. If every flip went to "
+        "one position, the exact binomial test would give p=0.2500, and it "
+        "needs at least 6 flips to reject a half. So this check could not "
+        "test the direction of the flips. That does not mean the judge is "
+        "free of position bias."
+    ) in r.summary()
+
+
+def test_position_statuses_for_nothing_scored_and_no_flips():
+    ties = _one_way(4).assign(winner=None)
+    assert position_bias(ties).status == "nothing_scored"
+    rows = [(i, f"x{i}", f"y{i}", f"x{i}") for i in range(4)]
+    rows += [(i, f"y{i}", f"x{i}", f"x{i}") for i in range(4)]
+    steady = position_bias(pd.DataFrame(
+        rows, columns=["pair_id", "option_a", "option_b", "winner"]
+    ))
+    assert steady.design == "both_orders"
+    assert steady.status == "no_flips"
+
+
+def test_a_hand_built_position_result_works_out_its_status():
+    r = PositionBias(
+        design="randomised", estimate=1.0, ci_low=0.478, ci_high=1.0,
+        p_value=0.0625, position_a_rate=1.0, n_a_wins=5, n_decisive=5,
+        consistency_rate=float("nan"), n_pairs=5, n_pairs_scored=5,
+        n_judgements=5, n_both_orders=0, n_ties=0,
+    )
+    assert r.status == "too_few_to_test"
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 5. Comparison frames with pandas extension dtypes are read as
+# plain values (INP-04). A categorical frame raised a raw TypeError.
+# --------------------------------------------------------------------------
+
+POSITION_FRAME = pd.DataFrame({
+    "pair_id": [1, 1, 2, 2, 3, 3],
+    "option_a": ["x", "y", "p", "q", "s", "t"],
+    "option_b": ["y", "x", "q", "p", "t", "s"],
+    "winner": ["x", "x", "p", None, "t", "t"],
+})
+
+
+@pytest.mark.parametrize("convert", [
+    lambda f: f.astype("category"),
+    lambda f: f.convert_dtypes(),
+    lambda f: f.astype({"winner": "category"}),
+], ids=["category", "convert_dtypes", "winner-only-category"])
+def test_position_bias_reads_extension_dtypes_like_objects(convert):
+    plain = position_bias(POSITION_FRAME)
+    r = position_bias(convert(POSITION_FRAME))
+    np.testing.assert_equal(dataclasses.astuple(r), dataclasses.astuple(plain))
+    assert r.summary() == plain.summary()
+
+
+def test_audit_reads_a_categorical_position_frame():
+    from evalaudit import audit
+
+    plain = audit(comparisons=POSITION_FRAME, config={"seed": 0})
+    r = audit(comparisons=POSITION_FRAME.astype("category"), config={"seed": 0})
+    assert [f.title for f in r.findings] == [f.title for f in plain.findings]
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 3b. LengthBias says each fit in plain sentences, with no
+# label-colon form. The interval keeps its "95% CI:" form, which every
+# result in the package uses.
+# --------------------------------------------------------------------------
+
+def _length_results():
+    rng = np.random.default_rng(41)
+    lengths = rng.integers(100, 900, size=(150, 2)).astype(float)
+    lengths[lengths[:, 0] == lengths[:, 1], 1] += 1
+    p = 1 / (1 + np.exp(-0.004 * (lengths[:, 0] - lengths[:, 1])))
+    judge = (rng.random(150) < p).astype(int)
+    human = np.where(rng.random(150) < 0.8, judge, 1 - judge)
+    return (
+        length_bias(judge, lengths),
+        length_bias(judge, lengths, human_preferences=human),
+    )
+
+
+def test_length_summaries_have_no_label_colon_form():
+    for r in _length_results():
+        assert np.isfinite(r.coefficient)
+        text = r.summary().replace("CI: ", "")
+        assert ":" not in text, text
+
+
+def test_the_preference_fit_reads_as_a_sentence():
+    without, _ = _length_results()
+    step = f"{without.sd_difference:.0f}"
+    assert without.summary().startswith(
+        f"In the judge preference model, {step} characters of extra length "
+        f"multiplies the odds the judge picks that answer by "
+    )
+
+
+def test_the_disagreement_fit_reads_as_a_sentence():
+    _, with_humans = _length_results()
+    assert np.isfinite(with_humans.disagreement_coefficient)
+    step = f"{with_humans.disagreement_sd_difference:.0f}"
+    assert (
+        f" In the disagreement model, judge-human disagreement is fitted "
+        f"against the same length difference, oriented by what the humans "
+        f"picked, and {step} characters multiplies the odds the judge breaks "
+        f"with them by "
+    ) in with_humans.summary()
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. judge_validation and length_bias pair by position, so they refuse
+# two pandas objects whose indexes hold a shared label at different
+# positions, with the check compare_paired uses (INP-05, DOCS-1). Paired by
+# position, a judge that matched the humans on every item scored alpha
+# 0.042 once its Series was sorted by id.
+# --------------------------------------------------------------------------
+
+def _labelled_items():
+    ids = [f"q{i}" for i in range(12)]
+    labels = ["pass", "pass", "fail", "pass", "fail", "fail", "pass", "fail",
+              "pass", "pass", "fail", "fail"]
+    return pd.Series(labels, index=ids)
+
+
+def test_judge_validation_refuses_labels_in_another_order():
+    human = _labelled_items()
+    judge = human.sort_index()
+    assert list(judge.index) != list(human.index)
+    with pytest.raises(ValueError) as refused:
+        judge_validation(human, judge, n_boot=200, seed=0)
+    message = str(refused.value)
+    assert message.startswith(
+        "human and judge must list the items in the same order, got two "
+        "pandas Series whose indexes hold the same labels in a different "
+        "order."
+    )
+    assert "judge.reindex(human.index)" in message
+    aligned = judge_validation(human, judge.reindex(human.index), n_boot=200, seed=0)
+    # Every label matches, so alpha is 1, as the krippendorff package says.
+    reference = kref.alpha(
+        reliability_data=[[0 if v == "fail" else 1 for v in human]] * 2,
+        level_of_measurement="nominal",
+    )
+    assert aligned.agreement == pytest.approx(reference) == pytest.approx(1.0)
+
+
+def test_judge_validation_refuses_slices_in_another_order():
+    human = _labelled_items()
+    slices = pd.Series(["easy", "hard"] * 6, index=human.index).sort_index()
+    with pytest.raises(ValueError, match="human and slices must list the items"):
+        judge_validation(human, human.copy(), slices=slices, n_boot=0)
+
+
+def test_judge_validation_pairs_a_nullable_index_with_a_numpy_one():
+    human = pd.Series([1, 0, 1, 1, 0, 1, 0, 0],
+                      index=pd.Index(range(8), dtype="Int64"))
+    judge = pd.Series([1, 0, 1, 0, 0, 1, 0, 1], index=pd.Index(range(8)))
+    r = judge_validation(human, judge, n_boot=0)
+    assert r.agreement == judge_validation(list(human), list(judge), n_boot=0).agreement
+
+
+def _length_pairs():
+    ids = [f"p{i}" for i in range(12)]
+    prefs = pd.Series([1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 1], index=ids)
+    lengths = pd.DataFrame(
+        {"a": np.arange(12) + 10, "b": np.full(12, 15)}, index=ids
+    )
+    return prefs, lengths
+
+
+def test_length_bias_refuses_human_preferences_in_another_order():
+    """Paired by position the same choices read as 6 disagreements."""
+    prefs, lengths = _length_pairs()
+    with pytest.raises(ValueError, match=(
+        "preferences and human_preferences must list the items in the same "
+        "order"
+    )):
+        length_bias(prefs, lengths.to_numpy(), human_preferences=prefs.sort_index())
+    aligned = length_bias(prefs, lengths.to_numpy(), human_preferences=prefs)
+    assert aligned.n_disagreements == 0
+
+
+def test_length_bias_refuses_a_length_frame_in_another_order():
+    prefs, lengths = _length_pairs()
+    with pytest.raises(ValueError) as refused:
+        length_bias(prefs, lengths.sort_index())
+    message = str(refused.value)
+    assert message.startswith(
+        "preferences and lengths must list the items in the same order, got "
+        "a pandas Series and a pandas DataFrame whose indexes"
+    )
+    assert (
+        length_bias(prefs, lengths).summary()
+        == length_bias(prefs, lengths.to_numpy()).summary()
+    )
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 6. A judge alpha no resample can move sits where it sits
+#
+# A judge that inverts every label on 40 items carries the same two labels
+# on each, so no interval is drawn. The summary said the data could not
+# show that the judge clears the lines, and that this "does not mean it
+# falls short of them", beside an accuracy of 0.0%. A value that cannot
+# move and sits below a line sits below it, which is how audit reads it.
+# --------------------------------------------------------------------------
+
+JUDGE_LINES_TAIL = (
+    " These lines were set for human coders, and how closely a judge has to "
+    "agree depends on the decision it is used for. Calling judge_validation "
+    "with a human_baseline measures the judge against a second human instead."
+)
+JUDGE_FIXED_BELOW_THE_FLOOR = (
+    " The alpha itself sits below 0.667, the conventional floor for drawing "
+    "any conclusion from coded data."
+)
+
+
+def _inverted(n=40):
+    human = [i % 2 for i in range(n)]
+    return human, [1 - h for h in human]
+
+
+def test_a_judge_that_inverts_every_label_sits_below_the_floor():
+    human, judge = _inverted()
+    r = judge_validation(human, judge, n_boot=200, seed=0)
+    # Every item holds one 0 and one 1, so observed disagreement is 1, and
+    # pooled the 80 labels are half zeros. Alpha is 1 - 79 / 40.
+    assert r.agreement == pytest.approx(1 - 79 / 40, abs=1e-12)
+    assert r.agreement == pytest.approx(
+        slow_alpha(to_long(np.array([human, judge], dtype=float)), "nominal"),
+        abs=1e-12,
+    )
+    assert r.accuracy == 0.0
+    assert r.identical_items is True
+    assert r.summary() == (
+        "Judge and human agree at alpha -0.975 (nominal, 40 items). "
+        + JUDGE_NO_SPREAD + " Plain accuracy is 0.0%."
+        + JUDGE_FIXED_BELOW_THE_FLOOR + JUDGE_LINES_TAIL
+    )
+    assert "does not mean it falls short" not in r.summary()
+
+
+def test_with_no_interval_computed_the_judge_summary_says_why_alpha_cannot_move():
+    human, judge = _inverted()
+    r = judge_validation(human, judge, n_boot=0)
+    assert r.identical_items is True
+    assert r.summary() == (
+        "Judge and human agree at alpha -0.975 (nominal, 40 items). No "
+        "interval was computed, so nothing here is placed against sampling "
+        "error. Plain accuracy is 0.0%. Every item carries the same two "
+        "labels, whichever side gave which, so every resample would be the "
+        "same data." + JUDGE_FIXED_BELOW_THE_FLOOR + JUDGE_LINES_TAIL
+    )
+
+
+@pytest.mark.parametrize("level", LEVELS)
+def test_identical_judge_items_never_say_they_may_not_fall_short(level):
+    r = judge_validation([1, 3] * 6, [3, 1] * 6, level=level, n_boot=100,
+                         seed=1)
+    assert r.identical_items is True
+    assert r.agreement < 0.667
+    assert "does not mean it falls short" not in r.summary()
+    assert JUDGE_FIXED_BELOW_THE_FLOOR + JUDGE_LINES_TAIL in r.summary()
+
+
+def _built_identical_judge(agreement):
+    """By hand. judge_validation never returns identical items with an
+    alpha at or above 0.667, since such items give a negative alpha."""
+    return JudgeValidation(
+        agreement=agreement,
+        ci_low=float("nan"),
+        ci_high=float("nan"),
+        accuracy=0.85,
+        n_items=10,
+        n_dropped=0,
+        level="nominal",
+        by_slice=pd.DataFrame(),
+        n_boot=1000,
+        n_boot_usable=0,
+        identical_items=True,
+    )
+
+
+def test_a_judge_alpha_that_cannot_move_between_the_lines_sits_below_the_bar():
+    assert _built_identical_judge(0.7).summary() == (
+        "Judge and human agree at alpha 0.700 (nominal, 10 items). "
+        + JUDGE_NO_SPREAD + " Plain accuracy is 85.0%. The alpha itself sits "
+        "below 0.800, the conventional bar for treating coded data as "
+        "reliable. With no spread to measure, the data cannot show that the "
+        "judge's agreement with the humans clears 0.667." + JUDGE_LINES_TAIL
+    )
+
+
+def test_a_judge_alpha_that_cannot_move_above_the_bar_shows_nothing_cleared():
+    assert _built_identical_judge(0.9).summary().endswith(
+        " Without an interval there is nothing to place the judge's "
+        "agreement with the humans against the conventional lines at 0.667 "
+        "and 0.800, so the data cannot show that it clears either. That does "
+        "not mean it falls short of them." + JUDGE_LINES_TAIL
+    )
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. A required column given twice is refused, and messages print plain
+# values (INP-10, INP-19)
+#
+# A second 'winner' column in position_bias raised "AttributeError:
+# 'DataFrame' object has no attribute 'dtype'". Ids and labels read out of
+# a frame are numpy scalars, and the messages printed them as numpy reprs,
+# such as "pair np.int64(0) names 'b'".
+# --------------------------------------------------------------------------
+
+def _three_judgements():
+    return pd.DataFrame({
+        "pair_id": ["p1", "p2", "p3"],
+        "option_a": ["x", "y", "x"],
+        "option_b": ["y", "x", "y"],
+        "winner": ["x", "x", "y"],
+    })
+
+
+@pytest.mark.parametrize("column", ["pair_id", "winner"])
+def test_position_bias_refuses_a_required_column_given_twice(column):
+    frame = _three_judgements()
+    frame.insert(4, "extra", frame[column])
+    frame.columns = [*frame.columns[:4], column]
+    with pytest.raises(ValueError) as refused:
+        position_bias(frame)
+    assert str(refused.value) == (
+        f"comparisons has 2 columns named {column!r}. Each required column "
+        f"must appear once, since nothing here can tell which copy to read. "
+        f"Drop or rename the extra one"
+    )
+
+
+def _numeric_baseline():
+    """Two items, raters 7 and 8. Rater 8 rates item 1 twice."""
+    return pd.DataFrame({
+        "item_id": [0, 0, 1, 1, 1],
+        "cluster_id": [0, 0, 1, 1, 1],
+        "rater_id": [7, 8, 7, 8, 8],
+        "rating": [1, 0, 1, 1, 0],
+    })
+
+
+def test_judge_validation_refuses_a_baseline_column_given_twice():
+    frame = _numeric_baseline().iloc[:4]
+    frame.insert(4, "extra", frame["rating"])
+    frame.columns = [*frame.columns[:4], "rating"]
+    with pytest.raises(ValueError) as refused:
+        judge_validation([1, 0], [1, 1], item_ids=[0, 1],
+                         human_baseline=frame, ties="drop", n_boot=0)
+    assert str(refused.value) == (
+        "human_baseline has 2 columns named 'rating'. Each required column "
+        "must appear once, since nothing here can tell which copy to read. "
+        "Drop or rename the extra one"
+    )
+
+
+def test_a_baseline_rater_named_twice_prints_plain_ids():
+    with pytest.raises(ValueError) as refused:
+        judge_validation([1, 0], [1, 1], item_ids=[0, 1],
+                         human_baseline=_numeric_baseline(), ties="drop",
+                         n_boot=0)
+    assert str(refused.value) == (
+        "human_baseline has duplicate rater/item pairs, starting with item 1 "
+        "rated twice by 8. Two rows for one rater on one item count that "
+        "rater twice. Keep one row per rater and item."
+    )
+
+
+def test_a_winner_not_on_offer_prints_plain_values():
+    frame = pd.DataFrame({
+        "pair_id": np.array([0, 1]),
+        "option_a": pd.Series([np.str_("B"), np.str_("A")], dtype=object),
+        "option_b": pd.Series([np.str_("C"), np.str_("B")], dtype=object),
+        "winner": pd.Series([np.str_("b"), np.str_("A")], dtype=object),
+    })
+    with pytest.raises(ValueError) as refused:
+        position_bias(frame)
+    assert str(refused.value) == (
+        "comparisons has a winner that was not on offer: pair 0 names 'b', "
+        "which is neither 'B' nor 'C'. Leave winner empty to record a tie."
+    )
+
+
+def test_an_output_against_itself_prints_a_plain_pair_id():
+    frame = pd.DataFrame({
+        "pair_id": np.array([5, 6]),
+        "option_a": ["x", "y"],
+        "option_b": ["x", "x"],
+        "winner": ["x", "x"],
+    })
+    with pytest.raises(ValueError) as refused:
+        position_bias(frame)
+    assert str(refused.value).startswith(
+        "comparisons pits an output against itself on pair 5, where both "
+        "sides are the same output."
+    )
+
+
+def test_mixed_slice_labels_print_plain_values():
+    human = [1, 0, 1, 0]
+    judge = [1, 0, 0, 0]
+    with pytest.raises(ValueError) as refused:
+        judge_validation(human, judge, n_boot=0, slices=[
+            np.str_("a"), np.int64(1), np.str_("a"), np.int64(1),
+        ])
+    assert str(refused.value) == (
+        "slices must be all text or all non-text labels, got 'a' and 1. Give "
+        "every slice label as text."
+    )
+
+
+def test_a_length_that_is_not_a_number_prints_a_plain_value():
+    lengths = pd.DataFrame({
+        "a": pd.Series([np.str_("long"), 5, 6], dtype=object),
+        "b": [5, 5, 5],
+    })
+    with pytest.raises(ValueError) as refused:
+        length_bias([1, 0, 1], lengths)
+    assert str(refused.value).startswith(
+        "lengths must be numbers, got the string 'long' in row 0, column 0, "
+        "counting from 0. "
+    )
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 7. The order check runs on every pair of pandas inputs that
+# pair by position, whatever type the first argument has. With human given
+# as a list, judge and slices were never compared. A slices Series in
+# another order then hid a slice where the judge missed every item. With
+# preferences given as a list, lengths and human_preferences were never
+# compared either.
+# --------------------------------------------------------------------------
+
+def _two_subjects():
+    """The judge matches the humans on every math item and misses every
+    code item, so a slice table built in the right order shows a math
+    accuracy of 1 and a code accuracy of 0."""
+    ids = [f"q{i:02d}" for i in range(40)]
+    slices = pd.Series(["math"] * 20 + ["code"] * 20, index=ids)
+    human = [1, 0] * 20
+    judge = pd.Series(human, index=ids)
+    judge.iloc[20:] = 1 - judge.iloc[20:]
+    return human, judge, slices
+
+
+def _first_mismatch(a: pd.Index, b: pd.Index) -> int:
+    return next(i for i in range(len(a)) if a[i] != b[i])
+
+
+def test_judge_and_slices_are_compared_when_human_is_a_list():
+    human, judge, slices = _two_subjects()
+    aligned = judge_validation(human, judge, slices=slices, n_boot=0)
+    table = aligned.by_slice.set_index("slice")
+    assert table.loc["math", "accuracy"] == 1.0
+    assert table.loc["code", "accuracy"] == 0.0
+
+    shuffled = slices.sample(frac=1, random_state=0)
+    first = _first_mismatch(judge.index, shuffled.index)
+    with pytest.raises(ValueError) as refused:
+        judge_validation(human, judge, slices=shuffled, n_boot=0)
+    message = str(refused.value)
+    assert message.startswith(
+        "judge and slices must list the items in the same order, got two "
+        "pandas Series whose indexes hold the same labels in a different "
+        "order."
+    )
+    assert (
+        f"The first mismatch is at position {first}, with "
+        f"{judge.index[first]!r} in judge and {shuffled.index[first]!r} in "
+        f"slices."
+    ) in message
+    assert "slices.reindex(judge.index)" in message
+
+
+def test_a_shuffled_judge_beside_slices_in_order_is_refused():
+    human, judge, slices = _two_subjects()
+    with pytest.raises(ValueError, match=(
+        "^judge and slices must list the items in the same order"
+    )):
+        judge_validation(
+            human, judge.sample(frac=1, random_state=0), slices=slices,
+            n_boot=0,
+        )
+
+
+def test_human_on_a_default_index_does_not_stop_the_judge_slices_check():
+    """A RangeIndex shares no label with the ids, so human pairs with
+    either by position, and the other pair is still compared."""
+    human, judge, slices = _two_subjects()
+    with pytest.raises(ValueError, match="^judge and slices must list"):
+        judge_validation(
+            pd.Series(human), judge, slices=slices.iloc[::-1], n_boot=0
+        )
+
+
+@pytest.mark.parametrize("plain, shuffled, pair", [
+    ("human", "slices", "judge and slices"),
+    ("human", "judge", "judge and slices"),
+    ("judge", "slices", "human and slices"),
+    ("judge", "human", "human and slices"),
+    ("slices", "judge", "human and judge"),
+    ("slices", "human", "human and judge"),
+])
+def test_every_pair_of_pandas_label_inputs_is_compared(plain, shuffled, pair):
+    human, judge, slices = _two_subjects()
+    inputs = {
+        "human": pd.Series(human, index=judge.index),
+        "judge": judge,
+        "slices": slices,
+    }
+    inputs[plain] = inputs[plain].tolist()
+    inputs[shuffled] = inputs[shuffled].iloc[::-1]
+    with pytest.raises(ValueError, match=(
+        f"^{pair} must list the items in the same order, got two pandas "
+        f"Series whose indexes hold the same labels in a different order."
+    )):
+        judge_validation(
+            inputs["human"], inputs["judge"], slices=inputs["slices"],
+            n_boot=0,
+        )
+
+
+def test_one_pandas_label_input_beside_lists_pairs_by_position():
+    human, judge, slices = _two_subjects()
+    shuffled = slices.sample(frac=1, random_state=0)
+    as_series = judge_validation(
+        human, judge.tolist(), slices=shuffled, n_boot=0
+    )
+    as_array = judge_validation(
+        human, judge.tolist(), slices=shuffled.to_numpy(), n_boot=0
+    )
+    pd.testing.assert_frame_equal(as_series.by_slice, as_array.by_slice)
+
+
+def _picks_by_id():
+    ids = [f"p{i}" for i in range(12)]
+    picks = [1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 1]
+    lengths = pd.DataFrame(
+        {"a": np.arange(12) + 10, "b": np.full(12, 15)}, index=ids
+    )
+    humans = pd.Series([1, 1, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1], index=ids)
+    return picks, lengths, humans
+
+
+def test_lengths_and_human_preferences_are_compared_when_picks_are_a_list():
+    picks, lengths, humans = _picks_by_id()
+    aligned = length_bias(picks, lengths, human_preferences=humans)
+    assert aligned.n_disagreements == sum(
+        p != h for p, h in zip(picks, humans.tolist())
+    ) == 4
+
+    reversed_humans = humans.iloc[::-1]
+    with pytest.raises(ValueError) as refused:
+        length_bias(picks, lengths, human_preferences=reversed_humans)
+    message = str(refused.value)
+    assert message.startswith(
+        "lengths and human_preferences must list the items in the same "
+        "order, got a pandas DataFrame and a pandas Series whose indexes "
+        "hold the same labels in a different order."
+    )
+    assert (
+        "The first mismatch is at position 0, with 'p0' in lengths and "
+        "'p11' in human_preferences."
+    ) in message
+    assert "human_preferences.reindex(lengths.index)" in message
+
+
+def test_a_shuffled_length_frame_beside_human_picks_in_order_is_refused():
+    picks, lengths, humans = _picks_by_id()
+    with pytest.raises(ValueError, match=(
+        "^lengths and human_preferences must list the items in the same order"
+    )):
+        length_bias(picks, lengths.iloc[::-1], human_preferences=humans)
+
+
+def test_picks_as_a_series_keep_their_own_pair_name():
+    picks, lengths, humans = _picks_by_id()
+    picks = pd.Series(picks, index=humans.index)
+    with pytest.raises(ValueError, match=(
+        "^preferences and human_preferences must list the items in the same "
+        "order"
+    )):
+        length_bias(
+            picks, lengths.to_numpy(), human_preferences=humans.iloc[::-1]
+        )
+
+
+# The docstrings say how inputs pair, as compare_paired's does, and name
+# every pair the order check compares.
+
+@pytest.mark.parametrize("function, pairs", [
+    (judge_validation, [
+        "human with judge", "human with slices", "judge with slices",
+    ]),
+    (length_bias, [
+        "preferences with lengths", "preferences with human_preferences",
+        "lengths with human_preferences",
+    ]),
+], ids=["judge_validation", "length_bias"])
+def test_the_docstring_says_items_pair_by_position(function, pairs):
+    text = " ".join(function.__doc__.split())
+    assert "pair by position" in text
+    assert "A pandas index is never used to align them" in text
+    assert "a shared label at different positions" in text
+    for pair in pairs:
+        assert pair in text
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 7. A label held in a 0-d array is the value it holds, and a
+# masked entry of a numpy masked array is a missing label. Both raised
+# "TypeError: len() of unsized object". On 0.6.0 a list of 0-d arrays gave
+# alpha 0.604, and a masked entry was read as whatever value sat under
+# the mask.
+# --------------------------------------------------------------------------
+
+H10 = [1, 0, 1, 1, 0, 1, 0, 0, 1, 1]
+J10 = [1, 0, 0, 1, 0, 1, 0, 1, 1, 1]
+
+
+def test_labels_in_zero_dimensional_arrays_read_as_the_values_they_hold():
+    r = judge_validation([np.array(v) for v in H10], J10, n_boot=0)
+    reference = kref.alpha(
+        reliability_data=[H10, J10], level_of_measurement="nominal"
+    )
+    assert r.agreement == pytest.approx(reference) == pytest.approx(0.604, abs=5e-4)
+    assert r.n_items == 10
+    assert r.n_dropped == 0
+    words = judge_validation(
+        [np.array(str(v)) for v in H10], [str(v) for v in J10], n_boot=0
+    )
+    assert words.agreement == pytest.approx(reference)
+
+
+@pytest.mark.parametrize("hidden", [0, 1, 7])
+def test_a_masked_label_is_set_aside_as_missing(hidden):
+    values = list(H10)
+    values[2] = hidden
+    masked = np.ma.array(values, mask=[0, 0, 1] + [0] * 7)
+    r = judge_validation(masked, J10, n_boot=0)
+    # The krippendorff package reads NaN as a missing rating.
+    reference = kref.alpha(
+        reliability_data=[[np.nan if k == 2 else v for k, v in enumerate(H10)],
+                          J10],
+        level_of_measurement="nominal",
+    )
+    assert r.n_dropped == 1
+    assert r.n_items == 9
+    assert r.agreement == pytest.approx(reference)
+    with_none = judge_validation(
+        [None if k == 2 else v for k, v in enumerate(H10)], J10, n_boot=0
+    )
+    assert r.agreement == with_none.agreement
+
+
+def test_a_masked_judge_label_and_a_masked_element_in_a_list_are_missing():
+    as_array = judge_validation(
+        H10, np.ma.array(J10, mask=[0] * 9 + [1]), n_boot=0
+    )
+    as_list = judge_validation(H10, J10[:9] + [np.ma.masked], n_boot=0)
+    reference = kref.alpha(
+        reliability_data=[H10, J10[:9] + [np.nan]],
+        level_of_measurement="nominal",
+    )
+    for r in (as_array, as_list):
+        assert r.n_dropped == 1
+        assert r.agreement == pytest.approx(reference)
+
+
+def test_masked_text_labels_are_missing_too():
+    human = np.ma.array(np.array(["a", "b", "a", "b"] * 3, dtype=object),
+                        mask=[1] + [0] * 11)
+    judge = ["a", "b", "a", "a"] * 3
+    r = judge_validation(human, judge, n_boot=0)
+    assert r.n_dropped == 1
+    assert r.n_items == 11
+
+
+def test_a_masked_array_with_nothing_masked_reads_as_its_data():
+    for mask in (False, [0] * 10):
+        r = judge_validation(np.ma.array(H10, mask=mask), J10, n_boot=0)
+        assert r.agreement == judge_validation(H10, J10, n_boot=0).agreement
+        assert r.n_dropped == 0
+
+
+def test_a_zero_dimensional_array_holding_a_list_is_still_refused_by_name():
+    inner = np.empty((), dtype=object)
+    inner[()] = [1, 0]
+    with pytest.raises(ValueError) as refused:
+        judge_validation([inner] + H10[1:], J10, n_boot=0)
+    assert str(refused.value) == (
+        f"human {ONE_LABEL} a list of length 2 at position 0. Give each item "
+        f"one label"
+    )
+
+
+def test_a_one_dimensional_array_inside_the_labels_is_refused_by_name():
+    with pytest.raises(ValueError) as refused:
+        judge_validation(H10, J10[:3] + [np.array([1, 0])] + J10[4:], n_boot=0)
+    assert str(refused.value) == (
+        f"judge {ONE_LABEL} an ndarray of length 2 at position 3. Give each "
+        f"item one label"
+    )
+
+
+def test_a_masked_slice_label_is_refused_as_missing():
+    slices = np.ma.array(["x", "y"] * 5, mask=[0, 0, 0, 1] + [0] * 6)
+    with pytest.raises(ValueError) as refused:
+        judge_validation(H10, J10, slices=slices, n_boot=0)
+    plain = [None if k == 3 else s for k, s in enumerate(["x", "y"] * 5)]
+    with pytest.raises(ValueError) as with_none:
+        judge_validation(H10, J10, slices=plain, n_boot=0)
+    assert str(refused.value) == str(with_none.value)
+
+
+def test_picks_in_zero_dimensional_arrays_read_as_the_picks_they_hold():
+    lengths = [[100, 50], [80, 120], [200, 210], [90, 300], [150, 40],
+               [60, 70], [100, 50], [80, 120], [200, 210], [90, 300]]
+    plain = length_bias(H10, lengths, human_preferences=J10)
+    wrapped = length_bias(
+        [np.array(v) for v in H10], lengths,
+        human_preferences=[np.array(v) for v in J10],
+    )
+    assert wrapped.summary() == plain.summary()
+    assert wrapped.n_disagreements == sum(
+        h != j for h, j in zip(H10, J10)
+    ) == 2
+
+
+def test_a_masked_pick_is_refused_as_missing():
+    lengths = [[4, 5], [5, 5], [6, 5], [7, 3]]
+    with pytest.raises(ValueError) as refused:
+        length_bias(np.ma.array([1, 0, 1, 1], mask=[0, 1, 0, 0]), lengths)
+    assert str(refused.value) == (
+        "preferences must name a pick for every pair, got a missing value in "
+        "row 1 counting from 0. Drop the pairs with no pick from every "
+        "argument before calling this."
+    )
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 7. A masked length is a missing length. np.asarray dropped the
+# mask, so the value under it was fitted. On 30 pairs the odds ratio read
+# 0.66 with 5.0 under the mask and 0.10 with 5000.0 there.
+# --------------------------------------------------------------------------
+
+def _thirty_pairs():
+    rng = np.random.default_rng(1)
+    lengths = rng.integers(50, 500, size=(30, 2)).astype(float)
+    picks = (rng.random(30) < 0.5).astype(int)
+    return picks, lengths
+
+
+@pytest.mark.parametrize("hidden", [5.0, 5000.0, np.nan])
+def test_a_masked_length_is_refused_as_missing(hidden):
+    picks, lengths = _thirty_pairs()
+    lengths[3, 1] = hidden
+    mask = np.zeros(lengths.shape, dtype=bool)
+    mask[3, 1] = True
+    with pytest.raises(ValueError) as refused:
+        length_bias(picks, np.ma.array(lengths, mask=mask))
+    assert str(refused.value) == (
+        "lengths must be finite, got nan in row 3 counting from 0. Drop each "
+        "such pair from every argument, or give its length."
+    )
+
+
+def test_masked_lengths_in_several_rows_are_counted():
+    picks, lengths = _thirty_pairs()
+    mask = np.zeros(lengths.shape, dtype=bool)
+    mask[[4, 9], [0, 1]] = True
+    with pytest.raises(ValueError, match=re.escape(
+        "lengths must be finite, got nan in 2 of 30 rows, the first in row 4 "
+        "counting from 0."
+    )):
+        length_bias(picks, np.ma.array(lengths, mask=mask))
+
+
+def test_a_masked_element_in_a_list_of_lengths_is_refused_as_missing():
+    with pytest.raises(ValueError, match=re.escape(
+        "lengths must be finite, got nan in row 1 counting from 0."
+    )):
+        length_bias([1, 0, 1], [[4, 5], [np.ma.masked, 5], [6, 5]])
+
+
+def test_masked_lengths_with_nothing_masked_read_as_their_data():
+    picks, lengths = _thirty_pairs()
+    plain = length_bias(picks, lengths)
+    for mask in (False, np.zeros(lengths.shape, dtype=bool)):
+        assert (
+            length_bias(picks, np.ma.array(lengths, mask=mask)).summary()
+            == plain.summary()
+        )
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 7. A bytearray or a memoryview is one value, as bytes is. On
+# 0.6.0 each was read as its byte values, so bytearray(b"abca") was the
+# four labels 97, 98, 99 and 97.
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("kind", [bytes, bytearray, memoryview])
+def test_byte_strings_of_every_kind_are_one_value(kind):
+    with pytest.raises(ValueError) as refused:
+        judge_validation(kind(b"abcabcabca"), list("abdabcabca"), n_boot=0)
+    assert str(refused.value) == (
+        f"human {ONE_LABEL} a single value of type {kind.__name__}. Pass a "
+        f"list or array with one label for each item"
+    )
+    with pytest.raises(ValueError) as refused:
+        length_bias(kind(b"\x01\x00\x01"), [[4, 5], [5, 5], [6, 5]])
+    assert str(refused.value).startswith(
+        f"preferences {ONE_LABEL} a single value of type {kind.__name__}."
+    )
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 7. A missing value inside a MultiIndex label counts as the same
+# label on both sides, as a missing label does in a flat index. A reversed
+# MultiIndex holding NaN read as two indexes that share some labels, with
+# the advice for a partial overlap.
+# --------------------------------------------------------------------------
+
+def test_a_reversed_multiindex_holding_nan_holds_the_same_labels():
+    index = pd.MultiIndex.from_arrays([[np.nan, 1, 2, 3, 4, 5, 6, 7], [0] * 8])
+    human = pd.Series([1, 0, 1, 1, 0, 1, 1, 0], index=index)
+    judge = pd.Series([0, 0, 1, 0, 0, 1, 1, 1], index=index[::-1])
+    with pytest.raises(ValueError) as refused:
+        judge_validation(human, judge, n_boot=0)
+    message = str(refused.value)
+    assert message.startswith(
+        "human and judge must list the items in the same order, got two "
+        "pandas Series whose indexes hold the same labels in a different "
+        "order."
+    )
+    assert "judge.reindex(human.index)" in message
+    assert "intersection" not in message
+
+
+def test_a_multiindex_with_nan_in_the_same_places_pairs_as_it_is():
+    levels = [[np.nan, 1, 2, 3, 4, 5, 6, 7], ["a", None] * 4]
+    human = pd.Series(H10[:8], index=pd.MultiIndex.from_arrays(levels))
+    judge = pd.Series(J10[:8], index=pd.MultiIndex.from_arrays(levels))
+    r = judge_validation(human, judge, n_boot=0)
+    assert r.agreement == judge_validation(H10[:8], J10[:8], n_boot=0).agreement
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. item_ids pairs by position with human, judge and slices, so the
+# order check compares it with each of them. An item_ids Series taken from
+# a copy of the frame in another order paired each judge label with the
+# human ratings of some other item. On 60 items the judge-human alpha read
+# 0.319 where the items lined up give 0.751, and the verdict said the judge
+# agrees with a human less than a second human does.
+# --------------------------------------------------------------------------
+
+def _sixty_with_a_baseline():
+    """Two human raters and a judge on 60 items, each right about 90% of
+    the time. The frame is indexed by item id and keeps the id as a column.
+    The baseline holds both humans' ratings, one row each."""
+    rng = np.random.default_rng(5)
+    n = 60
+    ids = [f"q{i:02d}" for i in range(n)]
+    truth = rng.integers(0, 2, n)
+    first = np.where(rng.random(n) < 0.9, truth, 1 - truth)
+    second = np.where(rng.random(n) < 0.9, truth, 1 - truth)
+    judge = np.where(rng.random(n) < 0.9, truth, 1 - truth)
+    baseline = pd.DataFrame({
+        "item_id": np.repeat(ids, 2),
+        "cluster_id": np.repeat(ids, 2),
+        "rater_id": np.tile(["r1", "r2"], n),
+        "rating": np.column_stack([first, second]).ravel(),
+    })
+    frame = pd.DataFrame(
+        {"item_id": ids, "human": first, "judge": judge}
+    ).set_index("item_id", drop=False)
+    return frame, baseline, second
+
+
+def _with_baseline(human, judge, item_ids, baseline, **kwargs):
+    return judge_validation(
+        human, judge, item_ids=item_ids, human_baseline=baseline,
+        ties="category", seed=0, **kwargs,
+    )
+
+
+def test_item_ids_in_the_order_of_the_labels_give_the_baseline_alphas():
+    frame, baseline, second = _sixty_with_a_baseline()
+    r = _with_baseline(
+        frame["human"], frame["judge"], frame["item_id"], baseline
+    )
+    # Judge-human pairs every human rating with the judge's label on the
+    # same item, and human-human pairs the two raters.
+    judge_per_rating = np.repeat(frame["judge"].to_numpy(), 2)
+    judge_human = kref.alpha(
+        reliability_data=[baseline["rating"].to_numpy(), judge_per_rating],
+        level_of_measurement="nominal",
+    )
+    human_human = kref.alpha(
+        reliability_data=[frame["human"].to_numpy(), second],
+        level_of_measurement="nominal",
+    )
+    assert r.baseline_judge_human == pytest.approx(judge_human)
+    assert judge_human == pytest.approx(0.751, abs=5e-4)
+    assert r.baseline_human_human == pytest.approx(human_human)
+    assert human_human == pytest.approx(0.702, abs=5e-4)
+    # A list, or a Series whose index shares no label with the others,
+    # pairs by position and gives the same result.
+    for item_ids in (
+        frame["item_id"].tolist(), frame["item_id"].reset_index(drop=True),
+    ):
+        again = _with_baseline(
+            frame["human"], frame["judge"], item_ids, baseline
+        )
+        assert again.summary() == r.summary()
+
+
+def test_item_ids_from_a_frame_in_another_order_are_refused():
+    frame, baseline, _ = _sixty_with_a_baseline()
+    other = frame.sample(frac=1, random_state=0)
+    first = _first_mismatch(frame.index, other.index)
+    with pytest.raises(ValueError) as refused:
+        _with_baseline(
+            frame["human"], frame["judge"], other["item_id"], baseline
+        )
+    message = str(refused.value)
+    assert message.startswith(
+        "human and item_ids must list the items in the same order, got two "
+        "pandas Series whose indexes hold the same labels in a different "
+        "order."
+    )
+    assert (
+        f"The first mismatch is at position {first}, with "
+        f"{frame.index[first]!r} in human and {other.index[first]!r} in "
+        f"item_ids."
+    ) in message
+    assert "item_ids.reindex(human.index)" in message
+
+
+@pytest.mark.parametrize("partner", ["human", "judge", "slices"])
+def test_item_ids_are_compared_with_each_label_input(partner):
+    """Only one label input is a Series, so no other pair can refuse."""
+    frame, baseline, _ = _sixty_with_a_baseline()
+    inputs = {
+        "human": frame["human"].tolist(),
+        "judge": frame["judge"].tolist(),
+        "slices": ["easy", "hard"] * 30,
+    }
+    inputs[partner] = pd.Series(inputs[partner], index=frame.index)
+    shuffled = frame["item_id"].sample(frac=1, random_state=1)
+    with pytest.raises(ValueError, match=(
+        f"^{partner} and item_ids must list the items in the same order, got "
+        f"two pandas Series whose indexes hold the same labels in a different "
+        f"order."
+    )):
+        _with_baseline(
+            inputs["human"], inputs["judge"], shuffled, baseline,
+            slices=inputs["slices"],
+        )
+
+
+def test_item_ids_sharing_some_labels_at_other_positions_are_refused():
+    frame, baseline, _ = _sixty_with_a_baseline()
+    item_ids = frame["item_id"].iloc[::-1].rename(
+        index={"q59": "q99"}
+    )
+    with pytest.raises(ValueError, match=(
+        "^human and item_ids must list the items in the same order, got two "
+        "pandas Series whose indexes share labels but hold them at different "
+        "positions."
+    )):
+        _with_baseline(frame["human"], frame["judge"], item_ids, baseline)
+
+
+def test_the_docstring_names_the_item_ids_pairs():
+    text = " ".join(judge_validation.__doc__.split())
+    assert "item_ids with each of human, judge and slices" in text
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. A row of lengths given as a masked array keeps its mask. np.asarray
+# reads a list of masked rows as plain numbers, so the value under the mask
+# was fitted with no notice. On 30 pairs the odds ratio read 0.66 with 5.0
+# under the mask and 0.10 with 5000.0 there.
+# --------------------------------------------------------------------------
+
+import warnings  # noqa: E402
+
+
+def _masked_rows(lengths, masked):
+    """Each row of ``lengths`` as a 1-D masked array, with the cells named
+    in ``masked`` as (row, column) masked."""
+    masks = np.zeros(lengths.shape, dtype=bool)
+    for row, column in masked:
+        masks[row, column] = True
+    return [np.ma.array(row, mask=mask) for row, mask in zip(lengths, masks)]
+
+
+@pytest.mark.parametrize("container", [list, tuple])
+@pytest.mark.parametrize("hidden", [5.0, 5000.0])
+def test_a_masked_cell_in_a_row_given_as_a_masked_array_is_refused(
+    hidden, container
+):
+    picks, lengths = _thirty_pairs()
+    lengths[3, 1] = hidden
+    rows = container(_masked_rows(lengths, [(3, 1)]))
+    with pytest.raises(ValueError) as refused:
+        length_bias(picks, rows)
+    assert str(refused.value) == (
+        "lengths must be finite, got nan in row 3 counting from 0. Drop each "
+        "such pair from every argument, or give its length."
+    )
+
+
+def test_masked_cells_in_several_masked_rows_are_counted():
+    picks, lengths = _thirty_pairs()
+    with pytest.raises(ValueError, match=re.escape(
+        "lengths must be finite, got nan in 2 of 30 rows, the first in row 4 "
+        "counting from 0."
+    )):
+        length_bias(picks, _masked_rows(lengths, [(4, 0), (9, 1)]))
+
+
+def test_one_masked_row_among_plain_rows_is_refused():
+    picks, lengths = _thirty_pairs()
+    rows = [list(row) for row in lengths]
+    rows[7] = np.ma.array(lengths[7], mask=[True, False])
+    with pytest.raises(ValueError, match=re.escape(
+        "lengths must be finite, got nan in row 7 counting from 0."
+    )):
+        length_bias(picks, rows)
+
+
+def test_masked_rows_with_nothing_masked_read_as_their_data():
+    picks, lengths = _thirty_pairs()
+    plain = length_bias(picks, lengths).summary()
+    assert length_bias(picks, _masked_rows(lengths, [])).summary() == plain
+    rows = [np.ma.array(row) for row in lengths]
+    assert length_bias(picks, rows).summary() == plain
+
+
+@pytest.mark.parametrize("cell", [
+    np.ma.masked, np.ma.array(5.0, mask=True),
+], ids=["np.ma.masked", "masked 0-d array"])
+def test_a_masked_cell_in_a_list_is_refused_with_no_warning(cell):
+    """numpy turns a masked 0-d cell into NaN on its own, with a UserWarning
+    about the conversion. The cell is read as missing before that, so the
+    refusal comes with no warning."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match=re.escape(
+            "lengths must be finite, got nan in row 1 counting from 0."
+        )):
+            length_bias([1, 0, 1], [[4, 5], [cell, 5], [6, 5]])
+    assert [str(w.message) for w in caught] == []
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. A numpy record, one value with named fields, is not one label.
+# Held in a 0-d array it raised "TypeError: Iterator operand 1 dtype could
+# not be cast", since its mask is a record too. A masked array of records
+# raised "IndexError: arrays used as indices must be of integer (or
+# boolean) type", and a bare record scalar raised "TypeError: unhashable
+# type". An array of records was read as one tuple per item.
+# --------------------------------------------------------------------------
+
+RECORD = np.dtype([("a", int), ("b", float)])
+
+
+def _in_a_0d_object_array(value):
+    holder = np.empty((), dtype=object)
+    holder[()] = value
+    return holder
+
+
+RECORD_ELEMENTS = {
+    "0-d record array": lambda: np.zeros((), dtype=RECORD),
+    "record scalar": lambda: np.zeros(2, dtype=RECORD)[0],
+    "recarray scalar": lambda: np.rec.array([(1, 2.0)], dtype=RECORD)[0],
+    "masked 0-d record": lambda: np.ma.array(
+        np.zeros((), dtype=RECORD), mask=(True, False)
+    ),
+    "unmasked 0-d record": lambda: np.ma.array(
+        np.zeros((), dtype=RECORD), mask=(False, False)
+    ),
+    "record in a 0-d object array": lambda: _in_a_0d_object_array(
+        np.zeros((), dtype=RECORD)
+    ),
+}
+
+RECORD_REFUSAL = (
+    "{side} " + ONE_LABEL + " a numpy record with fields 'a' and 'b' at "
+    "position {position}. Give each item one label"
+)
+
+
+@pytest.mark.parametrize("make", list(RECORD_ELEMENTS.values()),
+                         ids=list(RECORD_ELEMENTS))
+def test_a_record_inside_the_labels_is_refused_by_name(make):
+    with pytest.raises(ValueError) as refused:
+        judge_validation(H10[:4] + [make()] + H10[5:], J10, n_boot=0)
+    assert str(refused.value) == RECORD_REFUSAL.format(
+        side="human", position=4
+    )
+    with pytest.raises(ValueError) as refused:
+        judge_validation(H10, J10, slices=[make()] + ["x"] * 9, n_boot=0)
+    assert str(refused.value) == RECORD_REFUSAL.format(
+        side="slices", position=0
+    )
+    with pytest.raises(ValueError) as refused:
+        length_bias([1, 0, make()], [[4, 5], [5, 5], [6, 5]])
+    assert str(refused.value) == RECORD_REFUSAL.format(
+        side="preferences", position=2
+    )
+
+
+@pytest.mark.parametrize("level", ["nominal", "ordinal"])
+def test_audit_refuses_a_record_among_the_judge_labels_by_name(level):
+    from evalaudit import audit
+
+    with pytest.raises(ValueError) as refused:
+        audit(
+            judge={"human": H10, "judge": [np.zeros((), dtype=RECORD)] + J10[1:]},
+            config={"seed": 0, "level": level},
+        )
+    assert str(refused.value) == RECORD_REFUSAL.format(
+        side="judge", position=0
+    )
+
+
+ARRAYS_OF_RECORDS = {
+    "plain": lambda: np.zeros(10, dtype=RECORD),
+    "recarray": lambda: np.rec.array(
+        [(v, 0.0) for v in H10], dtype=RECORD
+    ),
+    "masked": lambda: np.ma.array(
+        np.zeros(10, dtype=RECORD), mask=[(0, 0), (1, 0)] + [(0, 0)] * 8
+    ),
+    "masked with nothing masked": lambda: np.ma.array(
+        np.zeros(10, dtype=RECORD)
+    ),
+}
+
+
+@pytest.mark.parametrize("make", list(ARRAYS_OF_RECORDS.values()),
+                         ids=list(ARRAYS_OF_RECORDS))
+def test_an_array_of_records_is_refused_by_name(make):
+    with pytest.raises(ValueError) as refused:
+        judge_validation(make(), J10, n_boot=0)
+    assert str(refused.value) == (
+        f"human {ONE_LABEL} an array of records with fields 'a' and 'b'. Pass "
+        f"the one field that holds the labels, such as human['a']"
+    )
+    with pytest.raises(ValueError) as refused:
+        length_bias(make()[:3], [[4, 5], [5, 5], [6, 5]])
+    assert str(refused.value).startswith(
+        f"preferences {ONE_LABEL} an array of records with fields 'a' and 'b'."
+    )
+
+
+def test_one_field_of_an_array_of_records_reads_as_labels():
+    records = np.rec.array([(v, 0.0) for v in H10], dtype=RECORD)
+    assert (
+        judge_validation(records["a"], J10, n_boot=0).summary()
+        == judge_validation(H10, J10, n_boot=0).summary()
+    )
+
+
+@pytest.mark.parametrize("masked", [True, False])
+def test_masked_lengths_held_as_records_are_refused_in_words(masked):
+    """Lengths need plain numbers. A record array is refused, masked or
+    not, with a ValueError and never an IndexError."""
+    records = np.zeros(3, dtype=RECORD)
+    if masked:
+        records = np.ma.array(records, mask=[(1, 0), (0, 0), (0, 0)])
+    with pytest.raises(ValueError, match="^lengths must"):
+        length_bias([1, 0, 1], records)
+    rows = [np.ma.array(np.zeros(2, dtype=RECORD), mask=[(1, 0), (0, 0)])] * 3
+    with pytest.raises(ValueError, match="^lengths must"):
+        length_bias([1, 0, 1], rows)
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. item_ids given as a pandas Index holds the ids as its labels, so
+# its values are compared with the index of each label input, as an
+# item_ids Series is. item_ids=other.index, the index of a copy of the
+# frame in another order, paired each judge label with the human ratings
+# of some other item. On the 60 items above the judge-human alpha read
+# 0.319 where the items lined up give 0.751, with no refusal.
+# --------------------------------------------------------------------------
+
+INDEX_IDS = {
+    "index of the frame": lambda frame: frame.index,
+    "pd.Index of the id column": lambda frame: pd.Index(frame["item_id"]),
+}
+
+
+@pytest.mark.parametrize("as_index", list(INDEX_IDS.values()),
+                         ids=list(INDEX_IDS))
+def test_item_ids_as_an_index_in_the_order_of_the_labels_pair_as_a_list(
+    as_index
+):
+    frame, baseline, _ = _sixty_with_a_baseline()
+    by_list = _with_baseline(
+        frame["human"], frame["judge"], frame["item_id"].tolist(), baseline
+    )
+    r = _with_baseline(frame["human"], frame["judge"], as_index(frame),
+                       baseline)
+    assert r.summary() == by_list.summary()
+    assert r.baseline_judge_human == pytest.approx(0.751, abs=5e-4)
+
+
+@pytest.mark.parametrize("as_index", list(INDEX_IDS.values()),
+                         ids=list(INDEX_IDS))
+def test_item_ids_as_an_index_in_another_order_are_refused(as_index):
+    frame, baseline, _ = _sixty_with_a_baseline()
+    other = frame.sample(frac=1, random_state=0)
+    first = _first_mismatch(frame.index, other.index)
+    with pytest.raises(ValueError) as refused:
+        _with_baseline(
+            frame["human"], frame["judge"], as_index(other), baseline
+        )
+    assert str(refused.value) == (
+        f"human and item_ids must list the items in the same order, got a "
+        f"pandas Series and a pandas Index, and the index of human holds the "
+        f"same labels as item_ids in a different order. evalaudit pairs "
+        f"items by position and does not align them on the index, so these "
+        f"would pair different items with each other. The first mismatch is "
+        f"at position {first}, with {frame.index[first]!r} in human and "
+        f"{other.index[first]!r} in item_ids. Pass the ids in the order of "
+        f"human, such as human.index, or reorder human with "
+        f"human.reindex(item_ids)"
+    )
+
+
+@pytest.mark.parametrize("partner", ["human", "judge", "slices"])
+def test_item_ids_as_an_index_are_compared_with_each_label_input(partner):
+    """Only one label input is a Series, so no other pair can refuse."""
+    frame, baseline, _ = _sixty_with_a_baseline()
+    inputs = {
+        "human": frame["human"].tolist(),
+        "judge": frame["judge"].tolist(),
+        "slices": ["easy", "hard"] * 30,
+    }
+    inputs[partner] = pd.Series(inputs[partner], index=frame.index)
+    shuffled = frame.index[np.random.default_rng(1).permutation(60)]
+    with pytest.raises(ValueError, match=re.escape(
+        f"{partner} and item_ids must list the items in the same order, got "
+        f"a pandas Series and a pandas Index, and the index of {partner} "
+        f"holds the same labels as item_ids in a different order."
+    )):
+        _with_baseline(
+            inputs["human"], inputs["judge"], shuffled, baseline,
+            slices=inputs["slices"],
+        )
+
+
+def test_item_ids_as_an_index_sharing_some_labels_are_refused():
+    """The ids are all real, so the baseline checks pass. The human index
+    holds q99 where the ids hold q59, and the ids run in reverse."""
+    frame, baseline, _ = _sixty_with_a_baseline()
+    human = frame["human"].rename(index={"q59": "q99"})
+    with pytest.raises(ValueError) as refused:
+        _with_baseline(
+            human, frame["judge"].tolist(), frame.index[::-1], baseline
+        )
+    message = str(refused.value)
+    assert message.startswith(
+        "human and item_ids must list the items in the same order, got a "
+        "pandas Series and a pandas Index, and the index of human shares "
+        "labels with item_ids but holds them at different positions."
+    )
+    # Position 0 holds q00 in human, which item_ids holds at its end, and
+    # q59 in item_ids.
+    assert (
+        "The first mismatch is at position 0, with 'q00' in human and 'q59' "
+        "in item_ids."
+    ) in message
+    assert message.endswith(
+        "Keep the items both hold and line them up, for example with shared "
+        "= human.index.intersection(item_ids), then human.loc[shared] with "
+        "shared as item_ids. If the index of human is not an item id, pass "
+        "its values with .to_numpy()"
+    )
+
+
+def test_labels_given_as_a_pandas_index_pair_by_position_as_a_list_does():
+    """An Index given as labels holds the labels themselves, which say
+    nothing about which item sits where. Beside a Series with the default
+    index, the labels 0 and 1 sit at other positions than the index labels
+    0 and 1, and they still pair by position."""
+    by_list = judge_validation(H10, J10, n_boot=0).summary()
+    assert judge_validation(
+        pd.Index(H10), pd.Series(J10), n_boot=0
+    ).summary() == by_list
+    assert judge_validation(
+        pd.Series(H10), pd.Index(J10), n_boot=0
+    ).summary() == by_list
+    slices = [1, 0] * 5
+    assert judge_validation(
+        pd.Series(H10), pd.Series(J10), slices=pd.Index(slices), n_boot=0
+    ).summary() == judge_validation(H10, J10, slices=slices,
+                                    n_boot=0).summary()
+
+
+def test_picks_given_as_a_pandas_index_pair_by_position_as_a_list_does():
+    picks, lengths = _thirty_pairs()
+    humans = 1 - picks
+    by_list = length_bias(
+        picks.tolist(), lengths, human_preferences=humans.tolist()
+    ).summary()
+    assert length_bias(
+        pd.Index(picks), pd.DataFrame(lengths),
+        human_preferences=pd.Series(humans),
+    ).summary() == by_list
+    assert length_bias(
+        pd.Series(picks), pd.DataFrame(lengths),
+        human_preferences=pd.Index(humans),
+    ).summary() == by_list
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. A record type with no fields, np.dtype([]), raised a raw
+# "IndexError: list index out of range" from the refusal meant for it. A
+# record with one field was said to have "fields".
+# --------------------------------------------------------------------------
+
+NO_FIELDS = np.dtype([])
+ONE_FIELD = np.dtype([("a", int)])
+
+NO_FIELD_ARRAYS = {
+    "plain": lambda: np.zeros(10, dtype=NO_FIELDS),
+    "masked": lambda: np.ma.array(np.zeros(10, dtype=NO_FIELDS)),
+}
+
+
+@pytest.mark.parametrize("make", list(NO_FIELD_ARRAYS.values()),
+                         ids=list(NO_FIELD_ARRAYS))
+def test_an_array_of_records_with_no_fields_is_refused_by_name(make):
+    message = (
+        f"{{side}} {ONE_LABEL} an array of records with no fields. It holds "
+        f"no labels, so pass a list or array with one label for each item"
+    )
+    with pytest.raises(ValueError) as refused:
+        judge_validation(make(), J10, n_boot=0)
+    assert str(refused.value) == message.format(side="human")
+    with pytest.raises(ValueError) as refused:
+        length_bias(make()[:3], [[4, 5], [5, 5], [6, 5]])
+    assert str(refused.value) == message.format(side="preferences")
+
+
+NO_FIELD_ELEMENTS = {
+    "0-d record array": lambda: np.zeros((), dtype=NO_FIELDS),
+    "record scalar": lambda: np.zeros(2, dtype=NO_FIELDS)[0],
+}
+
+
+@pytest.mark.parametrize("make", list(NO_FIELD_ELEMENTS.values()),
+                         ids=list(NO_FIELD_ELEMENTS))
+def test_a_record_with_no_fields_inside_the_labels_is_refused_by_name(make):
+    with pytest.raises(ValueError) as refused:
+        judge_validation(H10, J10[:2] + [make()] + J10[3:], n_boot=0)
+    assert str(refused.value) == (
+        f"judge {ONE_LABEL} a numpy record with no fields at position 2. "
+        f"Give each item one label"
+    )
+
+
+def test_audit_refuses_records_with_no_fields_by_name():
+    from evalaudit import audit
+
+    with pytest.raises(ValueError) as refused:
+        audit(judge={"human": np.zeros(10, dtype=NO_FIELDS), "judge": J10},
+              config={"seed": 0})
+    assert str(refused.value) == (
+        f"human {ONE_LABEL} an array of records with no fields. It holds no "
+        f"labels, so pass a list or array with one label for each item"
+    )
+
+
+def test_a_record_with_one_field_names_that_field():
+    with pytest.raises(ValueError) as refused:
+        judge_validation(np.zeros(10, dtype=ONE_FIELD), J10, n_boot=0)
+    assert str(refused.value) == (
+        f"human {ONE_LABEL} an array of records with the field 'a'. Pass the "
+        f"labels in that field, human['a']"
+    )
+    with pytest.raises(ValueError) as refused:
+        judge_validation(H10, J10[:2] + [np.zeros((), dtype=ONE_FIELD)]
+                         + J10[3:], n_boot=0)
+    assert str(refused.value) == (
+        f"judge {ONE_LABEL} a numpy record with the field 'a' at position 2. "
+        f"Give each item one label"
+    )
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. A record among the lengths is not a length, masked or not. A
+# masked record in a list of rows was turned into NaN by numpy, with
+# "UserWarning: Warning: converting a masked element to nan.", and then
+# refused as a missing length. Other record forms were refused with the
+# record printed as a tuple or as an array repr.
+# --------------------------------------------------------------------------
+
+LENGTH_RECORD = np.dtype([("a", float), ("b", float)])
+
+RECORD_CELLS = {
+    "masked 0-d record, one field masked": lambda: np.ma.array(
+        np.zeros((), dtype=LENGTH_RECORD), mask=(True, False)
+    ),
+    "masked 0-d record, nothing masked": lambda: np.ma.array(
+        np.zeros((), dtype=LENGTH_RECORD), mask=(False, False)
+    ),
+    "masked 0-d record, every field masked": lambda: np.ma.array(
+        np.zeros((), dtype=LENGTH_RECORD), mask=(True, True)
+    ),
+    "masked record from a masked array": lambda: np.ma.array(
+        np.zeros(2, dtype=LENGTH_RECORD), mask=[(1, 0), (0, 0)]
+    )[0],
+    "0-d record array": lambda: np.zeros((), dtype=LENGTH_RECORD),
+    "record scalar": lambda: np.zeros(2, dtype=LENGTH_RECORD)[0],
+}
+
+
+@pytest.mark.parametrize("make", list(RECORD_CELLS.values()),
+                         ids=list(RECORD_CELLS))
+def test_a_record_among_the_lengths_is_refused_in_words_with_no_warning(make):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError) as refused:
+            length_bias([1, 0, 1], [[4, 5], [make(), 5], [6, 5]])
+    assert str(refused.value) == (
+        "lengths must be numbers, got a numpy record with fields 'a' and 'b' "
+        "in row 1 counting from 0. Count the characters in each answer and "
+        "pass the counts."
+    )
+    assert [str(w.message) for w in caught] == []
+
+
+def test_a_record_with_no_fields_among_the_lengths_is_refused_in_words():
+    with pytest.raises(ValueError) as refused:
+        length_bias([1, 0, 1], [[4, 5], [5, 5], [6, np.zeros((), NO_FIELDS)]])
+    assert str(refused.value) == (
+        "lengths must be numbers, got a numpy record with no fields in row 2 "
+        "counting from 0. Count the characters in each answer and pass the "
+        "counts."
+    )
+
+
+LENGTH_RECORD_ARRAYS = {
+    "plain (3, 2)": lambda: np.zeros((3, 2), dtype=LENGTH_RECORD),
+    "masked (3, 2)": lambda: np.ma.array(
+        np.zeros((3, 2), dtype=LENGTH_RECORD),
+        mask=[[(1, 0), (0, 0)]] + [[(0, 0), (0, 0)]] * 2,
+    ),
+    "plain (3,)": lambda: np.zeros(3, dtype=LENGTH_RECORD),
+}
+
+
+@pytest.mark.parametrize("make", list(LENGTH_RECORD_ARRAYS.values()),
+                         ids=list(LENGTH_RECORD_ARRAYS))
+def test_lengths_held_in_an_array_of_records_are_refused_by_name(make):
+    with pytest.raises(ValueError) as refused:
+        length_bias([1, 0, 1], make())
+    assert str(refused.value) == (
+        "lengths must be numbers, got an array of records with fields 'a' and "
+        "'b'. Pass the two lengths of each pair as plain numbers, in an "
+        "(n, 2) array or a two-column frame."
+    )
+
+
+@pytest.mark.parametrize("masked", [True, False])
+def test_a_row_of_lengths_held_as_records_is_refused_by_name(masked):
+    row = np.zeros(2, dtype=LENGTH_RECORD)
+    if masked:
+        row = np.ma.array(row, mask=[(1, 0), (0, 0)])
+    with pytest.raises(ValueError) as refused:
+        length_bias([1, 0, 1], [[4, 5], [5, 5], row])
+    assert str(refused.value) == (
+        "lengths must be numbers, got an array of records with fields 'a' and "
+        "'b' as row 2 counting from 0. Pass the two lengths of each pair as "
+        "plain numbers, in an (n, 2) array or a two-column frame."
+    )
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. numpy stacks the rows of any sequence, a deque included, and drops
+# the mask of each row as it goes. Only a list or a tuple of rows had its
+# masks read, so in a deque the value under a mask was fitted. On 30 pairs
+# the odds ratio read 0.66 with 5.0 under the mask and 0.10 with 5000.0
+# there, with no refusal and no warning.
+# --------------------------------------------------------------------------
+
+import collections  # noqa: E402
+import collections.abc  # noqa: E402
+
+
+class _SequenceOfRows(collections.abc.Sequence):
+    """Rows behind the Sequence interface."""
+
+    def __init__(self, rows):
+        self._rows = list(rows)
+
+    def __len__(self):
+        return len(self._rows)
+
+    def __getitem__(self, position):
+        return self._rows[position]
+
+
+class _LenAndGetitem:
+    """Rows behind __len__ and __getitem__ alone, which numpy stacks too."""
+
+    def __init__(self, rows):
+        self._rows = list(rows)
+
+    def __len__(self):
+        return len(self._rows)
+
+    def __getitem__(self, position):
+        return self._rows[position]
+
+
+ROW_CONTAINERS = {
+    "deque": collections.deque,
+    "Sequence": _SequenceOfRows,
+    "len and getitem": _LenAndGetitem,
+}
+
+
+@pytest.mark.parametrize("container", list(ROW_CONTAINERS.values()),
+                         ids=list(ROW_CONTAINERS))
+@pytest.mark.parametrize("hidden", [5.0, 5000.0])
+def test_a_masked_row_in_any_sequence_of_rows_is_refused(hidden, container):
+    picks, lengths = _thirty_pairs()
+    lengths[3, 1] = hidden
+    rows = container(_masked_rows(lengths, [(3, 1)]))
+    with pytest.raises(ValueError) as refused:
+        length_bias(picks, rows)
+    assert str(refused.value) == (
+        "lengths must be finite, got nan in row 3 counting from 0. Drop each "
+        "such pair from every argument, or give its length."
+    )
+
+
+@pytest.mark.parametrize("container", list(ROW_CONTAINERS.values()),
+                         ids=list(ROW_CONTAINERS))
+def test_rows_in_any_sequence_with_nothing_masked_read_as_their_data(
+    container
+):
+    picks, lengths = _thirty_pairs()
+    plain = length_bias(picks, lengths).summary()
+    rows = container(_masked_rows(lengths, []))
+    assert length_bias(picks, rows).summary() == plain
+
+
+def test_audit_refuses_a_masked_row_in_a_deque():
+    from evalaudit import audit
+
+    picks, lengths = _thirty_pairs()
+    lengths[3, 1] = 5000.0
+    rows = collections.deque(_masked_rows(lengths, [(3, 1)]))
+    with pytest.raises(ValueError) as refused:
+        audit(judge={"preferences": picks, "lengths": rows},
+              config={"seed": 0})
+    assert str(refused.value) == (
+        "lengths must be finite, got nan in row 3 counting from 0. Drop each "
+        "such pair from every argument, or give its length."
+    )
+
+
+def test_a_series_or_a_generator_of_rows_keeps_the_reading_it_had():
+    """Only a container numpy stacks row by row is read again row by row.
+    numpy reads a Series of rows as one column and a generator as one
+    value, and both are still refused. The Series is refused for its shape
+    and the generator by its type, since a shape of () sent the caller to
+    look for a missing column."""
+    picks, lengths = _thirty_pairs()
+    rows = _masked_rows(lengths, [(3, 1)])
+    with pytest.raises(ValueError) as refused:
+        length_bias(picks, pd.Series(rows))
+    assert str(refused.value) == (
+        "lengths must have two columns, one per option, got shape (30,)"
+    )
+    with pytest.raises(ValueError) as refused:
+        length_bias(picks, (row for row in rows))
+    assert str(refused.value) == (
+        "lengths must have two columns, one per option, got a generator. "
+        "Pass a list with the two lengths of each pair, or an (n, 2) array."
+    )
+
+
+def test_the_docstrings_say_which_masks_of_lengths_are_read():
+    from evalaudit.judge import _as_lengths
+
+    for doc in (length_bias.__doc__, _as_lengths.__doc__):
+        text = " ".join(doc.split())
+        assert "a deque or another sequence of rows" in text
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. item_ids given as a pandas Index is compared with the index of a
+# label input only when that index holds labels. The index pandas gives a
+# Series built without one, a RangeIndex from 0 in steps of 1 with no name,
+# numbers the positions and names no item, so it is not compared. With ids
+# 1 to 60, pd.Index(frame["item_id"]) beside frame["human"] from a frame
+# with that index was refused as pairing different items, though the items
+# lined up. 0.6.0 gave judge-human 0.751 against 0.702 for it.
+# --------------------------------------------------------------------------
+
+def _sixty_with_int_ids(first_id):
+    """The sixty items above with int ids from first_id. The frame keeps
+    the index pandas gives it, and the ids sit in a column."""
+    frame, baseline, second = _sixty_with_a_baseline()
+    ids = list(range(first_id, first_id + 60))
+    as_int = dict(zip(frame["item_id"], ids))
+    baseline = baseline.assign(
+        item_id=baseline["item_id"].map(as_int),
+        cluster_id=baseline["cluster_id"].map(as_int),
+    )
+    frame = pd.DataFrame({
+        "item_id": ids,
+        "human": frame["human"].to_numpy(),
+        "judge": frame["judge"].to_numpy(),
+    })
+    return frame, baseline, second
+
+
+INT_INDEX_IDS = {
+    "pd.Index of the id column": lambda frame: pd.Index(frame["item_id"]),
+    "index of the frame set on the ids": (
+        lambda frame: frame.set_index("item_id").index
+    ),
+}
+
+
+@pytest.mark.parametrize("as_index", list(INT_INDEX_IDS.values()),
+                         ids=list(INT_INDEX_IDS))
+def test_item_ids_as_an_index_beside_the_default_index_pair_as_a_list(
+    as_index
+):
+    frame, baseline, second = _sixty_with_int_ids(1)
+    assert isinstance(frame.index, pd.RangeIndex)
+    slices = pd.Series(["easy", "hard"] * 30)
+    by_list = _with_baseline(
+        frame["human"], frame["judge"], frame["item_id"].tolist(), baseline,
+        slices=slices,
+    )
+    r = _with_baseline(
+        frame["human"], frame["judge"], as_index(frame), baseline,
+        slices=slices,
+    )
+    assert r.summary() == by_list.summary()
+    # The alphas worked out from the ratings directly, item by item.
+    judge_per_rating = np.repeat(frame["judge"].to_numpy(), 2)
+    judge_human = kref.alpha(
+        reliability_data=[baseline["rating"].to_numpy(), judge_per_rating],
+        level_of_measurement="nominal",
+    )
+    human_human = kref.alpha(
+        reliability_data=[frame["human"].to_numpy(), second],
+        level_of_measurement="nominal",
+    )
+    assert r.baseline_judge_human == pytest.approx(judge_human, abs=1e-9)
+    assert r.baseline_human_human == pytest.approx(human_human, abs=1e-9)
+    assert round(r.baseline_judge_human, 3) == 0.751
+    assert round(r.baseline_human_human, 3) == 0.702
+
+
+def test_item_ids_as_an_index_beside_the_default_index_are_not_compared():
+    """The default index numbers positions, so ids in any order name the
+    item at each position, as a list of them does."""
+    frame, baseline, _ = _sixty_with_int_ids(1)
+    shuffled = frame["item_id"].to_numpy()[
+        np.random.default_rng(2).permutation(60)
+    ]
+    by_list = _with_baseline(
+        frame["human"], frame["judge"], shuffled.tolist(), baseline
+    )
+    r = _with_baseline(
+        frame["human"], frame["judge"], pd.Index(shuffled), baseline
+    )
+    assert r.summary() == by_list.summary()
+
+
+RANGE_INDEXES_WITH_LABELS = {
+    "ids from 1": lambda: pd.RangeIndex(1, 61),
+    "ids from 0 set as the index": (
+        lambda: pd.RangeIndex(0, 60, name="item_id")
+    ),
+    "ids from 0 in steps of 2": lambda: pd.RangeIndex(0, 120, 2),
+}
+
+
+@pytest.mark.parametrize("make", list(RANGE_INDEXES_WITH_LABELS.values()),
+                         ids=list(RANGE_INDEXES_WITH_LABELS))
+def test_item_ids_as_an_index_beside_a_range_index_of_ids_are_compared(make):
+    """A RangeIndex that starts elsewhere, steps by more than 1 or has a
+    name holds labels, such as the ids set_index puts there."""
+    frame, baseline, _ = _sixty_with_int_ids(0)
+    index = make()
+    as_id = dict(zip(range(60), index))
+    baseline = baseline.assign(
+        item_id=baseline["item_id"].map(as_id),
+        cluster_id=baseline["cluster_id"].map(as_id),
+    )
+    human = pd.Series(frame["human"].to_numpy(), index=index)
+    shuffled = index[np.random.default_rng(2).permutation(60)]
+    first = _first_mismatch(index, shuffled)
+    with pytest.raises(ValueError) as refused:
+        _with_baseline(human, frame["judge"].tolist(), shuffled, baseline)
+    assert str(refused.value).startswith(
+        f"human and item_ids must list the items in the same order, got a "
+        f"pandas Series and a pandas Index, and the index of human holds the "
+        f"same labels as item_ids in a different order. evalaudit pairs "
+        f"items by position and does not align them on the index, so these "
+        f"would pair different items with each other"
+        f"{'' if index.name else ' if the index of human holds item ids'}. "
+        f"The first mismatch is at position {first}, with "
+        f"{int(index[first])!r} in human and {int(shuffled[first])!r} in "
+        f"item_ids."
+    )
+
+
+def _sixty_by(order):
+    """The sixty items with ids 1 to 60 and the frame put in another order
+    by a column, so its index holds row numbers and no item id."""
+    frame, baseline, _ = _sixty_with_int_ids(1)
+    frame["x"] = np.random.default_rng(3).permutation(60)
+    if order == "sorted by a column":
+        return frame.sort_values("x"), baseline
+    if order == "sorted and sorted back":
+        return frame.sort_values("x").sort_index(), baseline
+    kept = frame[frame["x"] >= 6]
+    return kept, baseline[baseline["item_id"].isin(kept["item_id"])]
+
+
+def test_an_integer_index_equal_to_the_default_one_is_not_compared():
+    """Sorting a frame and sorting it back leaves an index of 0 to 59 that
+    is no longer a RangeIndex. It numbers the positions as the default index
+    does, so the ids pair by position, as a list of them does."""
+    frame, baseline = _sixty_by("sorted and sorted back")
+    assert not isinstance(frame.index, pd.RangeIndex)
+    assert frame.index.equals(pd.RangeIndex(60))
+    r = _with_baseline(
+        frame["human"], frame["judge"], pd.Index(frame["item_id"]), baseline
+    )
+    assert round(r.baseline_judge_human, 3) == 0.751
+    assert round(r.baseline_human_human, 3) == 0.702
+
+
+@pytest.mark.parametrize(
+    "make",
+    [lambda: pd.Index(np.arange(60), name="item_id"),
+     lambda: pd.Index([str(i) for i in range(60)]),
+     lambda: pd.Index(np.arange(60) + 1)],
+    ids=["named", "text", "from 1"],
+)
+def test_an_index_that_names_items_is_compared_even_in_order(make):
+    """A name, text labels or another start each mark labels, so shuffled
+    ids beside such an index are refused."""
+    index = make()
+    frame, baseline, _ = _sixty_with_int_ids(0)
+    as_id = dict(zip(range(60), index))
+    baseline = baseline.assign(
+        item_id=baseline["item_id"].map(as_id),
+        cluster_id=baseline["cluster_id"].map(as_id),
+    )
+    human = pd.Series(frame["human"].to_numpy(), index=index)
+    shuffled = index[np.random.default_rng(2).permutation(60)]
+    with pytest.raises(ValueError, match="in a different order"):
+        _with_baseline(human, frame["judge"].tolist(), shuffled, baseline)
+
+
+@pytest.mark.parametrize("order", ["sorted by a column", "filtered"])
+def test_row_numbers_beside_an_index_of_ids_are_refused_as_maybe_row_numbers(
+    order
+):
+    """The rows line up, and the index of human holds row numbers that
+    overlap the ids 1 to 60. The check cannot tell row numbers from ids, so
+    it refuses, says which of the two would be a mismatch, and leads with the
+    call that is right for row numbers. That call gives the alphas of the
+    lined up items."""
+    frame, baseline = _sixty_by(order)
+    ids = pd.Index(frame["item_id"])
+    with pytest.raises(ValueError) as refused:
+        _with_baseline(frame["human"], frame["judge"], ids, baseline)
+    message = str(refused.value)
+    assert (
+        "so these would pair different items with each other if the index of "
+        "human holds item ids. The first mismatch is at position "
+    ) in message
+    assert message.endswith(
+        "If the index of human holds row numbers, as it does after a frame is "
+        "sorted or filtered, it names no item, so pass the ids as a list with "
+        "list(item_ids). If it holds item ids, keep the items both hold and "
+        "line them up, for example with shared = "
+        "human.index.intersection(item_ids), then human.loc[shared] with "
+        "shared as item_ids"
+    )
+    followed = _with_baseline(
+        frame["human"], frame["judge"], list(ids), baseline
+    )
+    plain = _with_baseline(
+        frame["human"].tolist(), frame["judge"].tolist(), ids.tolist(),
+        baseline,
+    )
+    assert followed.summary() == plain.summary()
+    if order == "sorted by a column":
+        assert round(followed.baseline_judge_human, 3) == 0.751
+
+
+def test_row_numbers_holding_the_same_labels_as_the_ids_are_not_reindexed_first():
+    """Ids 0 to 59 beside row numbers 0 to 59 in another order hold the same
+    labels. Reindexing human on the ids would mispair rows that line up, so
+    the list comes first in the advice here too."""
+    frame, baseline, _ = _sixty_with_int_ids(0)
+    order = np.random.default_rng(3).permutation(60)
+    ids = frame["item_id"].to_numpy()[np.random.default_rng(4).permutation(60)]
+    human = pd.Series(frame["human"].to_numpy(), index=order)
+    with pytest.raises(ValueError) as refused:
+        _with_baseline(human, frame["judge"].tolist(), pd.Index(ids), baseline)
+    assert str(refused.value).endswith(
+        "it names no item, so pass the ids as a list with list(item_ids). If "
+        "it holds item ids, pass the ids in the order of human, such as "
+        "human.index, or reorder human with human.reindex(item_ids)"
+    )
+
+
+def test_two_series_beside_the_default_index_are_still_compared():
+    """Only an Index given as item_ids skips the default index. Two Series
+    are compared by their indexes whatever those hold, item_ids among
+    them."""
+    frame, baseline, _ = _sixty_with_int_ids(1)
+    order = np.random.default_rng(2).permutation(60)
+    judge = pd.Series(frame["judge"].to_numpy()[order], index=order)
+    with pytest.raises(ValueError, match=re.escape(
+        "human and judge must list the items in the same order, got two "
+        "pandas Series whose indexes hold the same labels in a different "
+        "order."
+    )):
+        _with_baseline(
+            frame["human"], judge, frame["item_id"].tolist(), baseline
+        )
+    item_ids = pd.Series(frame["item_id"].to_numpy()[order], index=order)
+    with pytest.raises(ValueError, match=re.escape(
+        "human and item_ids must list the items in the same order, got two "
+        "pandas Series whose indexes hold the same labels in a different "
+        "order."
+    )):
+        _with_baseline(frame["human"], frame["judge"], item_ids, baseline)
+
+
+def test_the_docstring_says_when_an_index_of_ids_is_compared():
+    text = " ".join(judge_validation.__doc__.split())
+    assert (
+        "unless that index is the one pandas gives a Series built without "
+        "one, a RangeIndex from 0 in steps of 1 with no name"
+    ) in text
+    assert (
+        "An unnamed integer index equal to it, such as the one sort_index "
+        "leaves, is read the same way."
+    ) in text
+    assert (
+        "Row numbers in another order, as a sorted or filtered frame holds, "
+        "cannot be told from integer ids, so where they share labels with the "
+        "ids the call is refused. Pass the ids as a list there, with "
+        "list(item_ids)."
+    ) in text
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. A record held in an array of one element among the lengths is not
+# a length either. A masked one was turned into NaN by numpy, with
+# "UserWarning: Warning: converting a masked element to nan.", and refused
+# as a missing length. An unmasked one, and an object array holding a
+# record, were printed as a numpy repr.
+# --------------------------------------------------------------------------
+
+def _object_array_holding(value, shape):
+    held = np.empty(shape, dtype=object)
+    held[()] = value
+    return held
+
+
+RECORDS_IN_ONE_ELEMENT = {
+    "masked one-element record array, one field masked": lambda: np.ma.array(
+        np.zeros(1, dtype=LENGTH_RECORD), mask=[(1, 0)]
+    ),
+    "masked one-element record array, every field masked": lambda: np.ma.array(
+        np.zeros(1, dtype=LENGTH_RECORD), mask=[(1, 1)]
+    ),
+    "masked one-element record array, nothing masked": lambda: np.ma.array(
+        np.zeros(1, dtype=LENGTH_RECORD)
+    ),
+    "one-element record array": lambda: np.zeros(1, dtype=LENGTH_RECORD),
+    "0-d object array holding a record": lambda: np.array(
+        np.zeros(2, dtype=LENGTH_RECORD)[0], dtype=object
+    ),
+    "0-d object array holding a 0-d record array": lambda: _object_array_holding(
+        np.zeros((), dtype=LENGTH_RECORD), ()
+    ),
+    "one-element object array holding a record": lambda: _object_array_holding(
+        np.zeros(2, dtype=LENGTH_RECORD)[0], (1,)
+    ),
+}
+
+
+@pytest.mark.parametrize("make", list(RECORDS_IN_ONE_ELEMENT.values()),
+                         ids=list(RECORDS_IN_ONE_ELEMENT))
+@pytest.mark.parametrize("rows", ["list", "object array"])
+def test_a_record_held_in_one_element_among_the_lengths_is_refused_in_words(
+    rows, make
+):
+    lengths = [[4, 5], [make(), 5], [6, 5]]
+    if rows == "object array":
+        cells = np.empty((3, 2), dtype=object)
+        for i, row in enumerate(lengths):
+            for j, cell in enumerate(row):
+                cells[i, j] = cell
+        lengths = cells
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError) as refused:
+            length_bias([1, 0, 1], lengths)
+    assert str(refused.value) == (
+        "lengths must be numbers, got a numpy record with fields 'a' and 'b' "
+        "in row 1 counting from 0. Count the characters in each answer and "
+        "pass the counts."
+    )
+    assert [str(w.message) for w in caught] == []
+
+
+def test_audit_refuses_a_record_held_in_one_element_among_the_lengths():
+    from evalaudit import audit
+
+    cell = np.ma.array(np.zeros(1, dtype=LENGTH_RECORD), mask=[(1, 0)])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError) as refused:
+            audit(judge={"preferences": [1, 0, 1],
+                         "lengths": [[4, 5], [cell, 5], [6, 5]]},
+                  config={"seed": 0})
+    assert str(refused.value) == (
+        "lengths must be numbers, got a numpy record with fields 'a' and 'b' "
+        "in row 1 counting from 0. Count the characters in each answer and "
+        "pass the counts."
+    )
+    assert [str(w.message) for w in caught] == []
+
+
+def test_a_masked_one_element_length_is_missing_with_no_warning():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError) as refused:
+            length_bias(
+                [1, 0, 1],
+                [[4, 5], [np.ma.array([5.0], mask=[True]), 5], [6, 5]],
+            )
+    assert str(refused.value) == (
+        "lengths must be finite, got nan in row 1 counting from 0. Drop each "
+        "such pair from every argument, or give its length."
+    )
+    assert [str(w.message) for w in caught] == []
+
+
+def test_a_one_element_length_with_nothing_masked_reads_as_its_value():
+    plain = length_bias([1, 0, 1], [[4, 5], [5.0, 5], [6, 5]]).summary()
+    held = [[4, 5], [np.ma.array([5.0]), 5], [6, 5]]
+    assert length_bias([1, 0, 1], held).summary() == plain
+
+
+def test_a_length_cell_that_holds_itself_is_refused_in_words():
+    """numpy's cast to float followed such an array forever and ended the
+    process with a stack overflow, on 0.6.0 too."""
+    own = np.empty((), dtype=object)
+    own[()] = own
+    first = np.empty((), dtype=object)
+    second = np.empty((), dtype=object)
+    first[()] = second
+    second[()] = first
+    for cell in (own, first):
+        with pytest.raises(ValueError, match=re.escape(
+            "lengths must be numbers, got an array that holds itself in row 1 "
+            "counting from 0."
+        )):
+            length_bias([1, 0, 1], [[4, 5], [cell, 5], [6, 5]])
+
+
+def test_a_masked_length_inside_an_object_array_is_missing_with_no_warning():
+    held = np.empty((), dtype=object)
+    held[()] = np.ma.masked
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(ValueError, match=re.escape(
+            "lengths must be finite, got nan in row 1 counting from 0."
+        )):
+            length_bias([1, 0, 1], [[4, 5], [held, 5], [6, 5]])
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 11. The slice rule reads every row of by_slice.
+#
+# It used to read the first row only. The table sorts by alpha, so a handful
+# of odd items with no interval sat on top and hid a 100-item slice where the
+# judge was at chance, and a slice the judge got wrong on every item was lost
+# because its interval is withheld.
+# --------------------------------------------------------------------------
+
+# Fewer items than this and a slice is called provisional. Written out here,
+# so the rule cannot move without a test noticing.
+SLICE_MINIMUM = 30
+
+
+def _easy_and_hard():
+    """300 items with 294 matches, and 100 with 50 matches.
+
+    On 'hard' both sides used each label 100 times out of 200, so alpha is
+    1 - 199 * 100 / (200 ** 2 - 2 * 100 ** 2) = 0.005.
+    """
+    easy_h = [0, 1] * 150
+    easy_j = easy_h[:294] + [1 - x for x in easy_h[294:]]
+    hard_h = [0, 1] * 50
+    hard_j = hard_h[:50] + [1 - x for x in hard_h[50:]]
+    return easy_h + hard_h, easy_j + hard_j, ["easy"] * 300 + ["hard"] * 100
+
+
+def _with_slice(name, human, judge):
+    h, j, s = _easy_and_hard()
+    return h + human, j + judge, s + [name] * len(human)
+
+
+@pytest.mark.parametrize("name, human, judge, figure", [
+    ("flip", [0] * 5, [1] * 5, -0.8),
+    ("flip", [0] * 2, [1] * 2, -0.5),
+    ("tiny", [0, 1, 0, 1, 1], [1, 0, 1, 0, 1], None),
+    # Two fails the judge missed. More than a tenth of the resamples hold
+    # neither, so the slice has an alpha and no interval.
+    ("rare", [1] * 18 + [0] * 2, [1] * 20, None),
+], ids=["five-inverted", "two-inverted", "five-mixed", "rare-fails"])
+def test_a_small_odd_slice_does_not_hide_a_failing_one(
+    name, human, judge, figure
+):
+    h, j, s = _with_slice(name, human, judge)
+    r = judge_validation(h, j, slices=s, seed=0)
+
+    table = r.by_slice.set_index("slice")
+    hard = table.loc["hard"]
+    assert hard["agreement"] == pytest.approx(0.005, abs=1e-12)
+    assert hard["ci_high"] < r.ci_low
+    assert r.by_slice.iloc[0]["slice"] == name, "the odd slice sorts first"
+    if figure is not None:
+        assert table.loc[name, "agreement"] == pytest.approx(figure, abs=1e-12)
+
+    assert r.slice_is_distinguishable is True
+    assert r.worst_slice == "hard"
+    text = r.summary()
+    assert (
+        f" Slice 'hard' agrees at 0.005 on 100 items, and its interval tops "
+        f"out at {hard['ci_high']:.3f}, clear of the {r.ci_low:.3f} lower "
+        f"bound on the overall figure."
+    ) in text
+    assert "No slice carries both" not in text
+    assert REFUSES_A_SLICE not in text
+    assert (
+        f" Slice {name!r} has a lower figure, "
+        f"{table.loc[name, 'agreement']:.3f} on {len(human)} items, and was "
+        f"passed over because it holds fewer than 30 items."
+    ) in text
+
+
+@pytest.mark.parametrize("wrong", [40, 39])
+def test_a_slice_the_judge_gets_wrong_on_every_item_is_named(wrong):
+    """One right answer out of 40 leaves an interval and none leaves a fixed
+    alpha. The second judge is worse, so it cannot read better."""
+    h, j, s = _with_slice("safety", [0] * 40, [1] * wrong + [0] * (40 - wrong))
+    # Without 'hard', so 'safety' is the only slice that fails.
+    keep = [i for i, name in enumerate(s) if name != "hard"]
+    h, j, s = ([x[i] for i in keep] for x in (h, j, s))
+    r = judge_validation(h, j, slices=s, seed=0)
+
+    row = r.by_slice.iloc[0]
+    assert row["slice"] == "safety"
+    assert bool(np.isnan(row["ci_high"])) is (wrong == 40)
+    assert r.slice_is_distinguishable is True
+    assert r.worst_slice == "safety"
+    if wrong == 40:
+        # Every item carries one of each label, so alpha is -1 + 1 / n.
+        assert row["agreement"] == pytest.approx(-1 + 1 / 40, abs=1e-12)
+        assert r.summary().endswith(
+            f" Worst slice 'safety' agrees at -0.975 on 40 items, below the "
+            f"{r.ci_low:.3f} lower bound on the overall figure. Every item in "
+            f"it carries the same two labels, whichever side gave which, so "
+            f"no resample can move that figure and it has no interval. The "
+            f"headline number is carried by the rest of the data."
+        )
+
+
+def test_a_slice_inverted_both_ways_is_fixed_too():
+    h, j, s = _with_slice("swap", [0, 1] * 50, [1, 0] * 50)
+    r = judge_validation(h, j, slices=s, seed=0)
+    assert r.worst_slice == "swap"
+    assert r.by_slice.iloc[0]["agreement"] == pytest.approx(-0.99, abs=1e-12)
+    assert " Slice 'hard' sits below that bound too, on 100 items." in (
+        r.summary()
+    )
+
+
+@pytest.mark.parametrize("level", LEVELS)
+def test_a_fixed_slice_is_read_at_every_level(level):
+    h, j, s = _with_slice("flip", [0] * 35, [1] * 35)
+    r = judge_validation(h, j, slices=s, level=level, seed=0)
+    assert r.worst_slice == "flip"
+
+
+@pytest.mark.parametrize("count, named", [(29, False), (30, True)])
+@pytest.mark.parametrize("wrong_by", [0, 1], ids=["fixed", "interval"])
+def test_a_slice_needs_thirty_items_to_be_named(count, named, wrong_by):
+    rng = np.random.default_rng(5)
+    human = rng.integers(0, 2, 400)
+    judge = np.where(rng.random(400) < 0.97, human, 1 - human)
+    h = list(human) + [0] * count
+    j = list(judge) + [1] * (count - wrong_by) + [0] * wrong_by
+    s = ["most"] * 400 + ["few"] * count
+    r = judge_validation(h, j, slices=s, seed=0)
+
+    row = r.by_slice.iloc[0]
+    assert row["slice"] == "few" and int(row["n_items"]) == count
+    assert r.slice_is_distinguishable is named
+    assert r.worst_slice == ("few" if named else None)
+    text = r.summary()
+    assert (NAMES_A_SLICE in text) is named
+    assert ("provisional" in text) is not named
+    if not named:
+        assert f" Slice 'few' agrees at {row['agreement']:.3f} on 29 items" in text
+        assert text.endswith(
+            " That slice holds only 29 items, fewer than the 30 a slice needs "
+            "before it is named as the worst, so treat the gap as provisional "
+            "and grade more of them before acting."
+        )
+
+
+# The sentences on tables built by hand, one row of each kind. The kinds are
+# "interval", "fixed" (every item alike), "undefined" (an alpha whose
+# resamples were mostly undefined) and "none" (no alpha).
+
+def _slice_row(name, count, alpha, low=float("nan"), high=float("nan"),
+               kind="interval"):
+    note = {
+        "interval": "", "undefined": "",
+        "fixed": NOTE_SLICE_IDENTICAL, "none": NOTE_SLICE_NO_VARIANCE,
+    }[kind]
+    return {"slice": name, "n_items": count, "agreement": alpha,
+            "ci_low": low, "ci_high": high, "accuracy": 0.5, "note": note}
+
+
+def _slice_result(rows, low=0.6, high=0.8):
+    table = pd.DataFrame(rows).sort_values(
+        "agreement", na_position="last", kind="mergesort"
+    ).reset_index(drop=True)
+    return JudgeValidation(
+        agreement=0.7, ci_low=low, ci_high=high, accuracy=0.85, n_items=1000,
+        n_dropped=0, level="nominal", by_slice=table, n_boot=1000,
+        n_boot_usable=1000,
+    )
+
+
+NAN = float("nan")
+HEADLINE = " The headline number is carried by the rest of the data."
+NOT_EQUAL_NOTE = (
+    " That does not mean it does equally well on all of them."
+)
+TOP_NOTE = " Do not read the top of the table as a failure."
+
+
+@pytest.mark.parametrize("rows, named, sentence", [
+    # The ordinary case, worded as before.
+    ([_slice_row("a", 60, 0.1, -0.1, 0.3), _slice_row("b", 60, 0.9, 0.8, 1.0)],
+     "a",
+     " Worst slice 'a' agrees at 0.100 on 60 items, and its interval tops out "
+     "at 0.300, clear of the 0.600 lower bound on the overall figure."
+     + HEADLINE),
+    # Two slices of the same figure. The first in the table is named and is
+    # not called the worst.
+    ([_slice_row("a", 60, 0.1, -0.1, 0.3), _slice_row("b", 80, 0.1, -0.1, 0.2),
+      _slice_row("c", 60, 0.9, 0.8, 1.0)],
+     "a",
+     " Slice 'a' agrees at 0.100 on 60 items, and its interval tops out at "
+     "0.300, clear of the 0.600 lower bound on the overall figure."
+     + HEADLINE + " Slice 'b' sits below that bound too, on 80 items."),
+    # A tie with a slice whose own interval reaches the bound.
+    ([_slice_row("wide", 31, 0.1, -0.5, 0.7), _slice_row("a", 60, 0.1, -0.1, 0.3)],
+     "a",
+     " Slice 'a' agrees at 0.100 on 60 items, and its interval tops out at "
+     "0.300, clear of the 0.600 lower bound on the overall figure."
+     + HEADLINE + " Slice 'wide' has the same figure on 31 items and was "
+     "passed over because it has an interval that reaches that bound."),
+    # Several passed over, each for its own reason.
+    ([_slice_row("flip", 5, -0.8, kind="fixed"),
+      _slice_row("rare", 40, -0.05, kind="undefined"),
+      _slice_row("wide", 31, 0.05, -0.5, 0.7),
+      _slice_row("a", 60, 0.1, -0.1, 0.3), _slice_row("flat", 40, NAN, kind="none")],
+     "a",
+     " Slice 'a' agrees at 0.100 on 60 items, and its interval tops out at "
+     "0.300, clear of the 0.600 lower bound on the overall figure."
+     + HEADLINE + " 3 slices with figures as low or lower were passed over, "
+     "because each holds fewer than 30 items, has no interval or has an "
+     "interval that reaches that bound."),
+    # Three that count.
+    ([_slice_row("a", 60, 0.1, -0.1, 0.3), _slice_row("b", 60, 0.2, -0.1, 0.3),
+      _slice_row("c", 60, 0.3, -0.1, 0.4), _slice_row("thin", 9, 0.4, 0.3, 0.5)],
+     "a",
+     " Worst slice 'a' agrees at 0.100 on 60 items, and its interval tops out "
+     "at 0.300, clear of the 0.600 lower bound on the overall figure."
+     + HEADLINE + " 2 other slices of at least 30 items sit below that bound "
+     "too."),
+    # Only thin ones count, and a larger slice with a lower figure does not.
+    ([_slice_row("rare", 40, -0.9, kind="undefined"),
+      _slice_row("flip", 5, -0.8, kind="fixed"),
+      _slice_row("x", 10, 0.1, -0.1, 0.3), _slice_row("y", 10, 0.2, -0.1, 0.3),
+      _slice_row("b", 60, 0.9, 0.8, 1.0)],
+     None,
+     " Slice 'flip' agrees at -0.800 on 5 items, below the 0.600 lower bound "
+     "on the overall figure. Every item in it carries the same two labels, "
+     "whichever side gave which, so no resample can move that figure and it "
+     "has no interval. That slice holds only 5 items, fewer than the 30 a "
+     "slice needs before it is named as the worst, so treat the gap as "
+     "provisional and grade more of them before acting. 2 other slices of "
+     "fewer than 30 items sit below that bound too. Slice 'rare' has a lower "
+     "figure, -0.900 on 40 items, and was passed over because it has no "
+     "interval."),
+    # Nothing counts, and the lowest slice has no interval.
+    ([_slice_row("rare", 20, -0.05, kind="undefined"),
+      _slice_row("a", 60, 0.65, 0.5, 0.8), _slice_row("b", 60, 0.9, 0.82, 1.0)],
+     None,
+     " No slice can be placed below the 0.600 lower bound on the overall "
+     "figure, so the data cannot show that the judge does worse on any one "
+     "slice." + NOT_EQUAL_NOTE + " Slice 'rare' agrees at -0.050 on 20 items "
+     "and has no interval to place it with." + TOP_NOTE),
+    ([_slice_row("rare", 20, -0.05, kind="undefined"),
+      _slice_row("rarer", 25, 0.05, kind="undefined"),
+      _slice_row("a", 60, 0.65, 0.5, 0.8)],
+     None,
+     " No slice can be placed below the 0.600 lower bound on the overall "
+     "figure, so the data cannot show that the judge does worse on any one "
+     "slice." + NOT_EQUAL_NOTE + " 2 slices have a figure below that bound "
+     "and no interval to place them with." + TOP_NOTE),
+    # The lowest slice runs wholly above the overall interval, so the two do
+    # not overlap.
+    ([_slice_row("a", 60, 0.9, 0.85, 0.95), _slice_row("b", 60, 0.95, 0.9, 1.0)],
+     None,
+     " No slice can be placed below the 0.600 lower bound on the overall "
+     "figure, so the data cannot show that the judge does worse on any one "
+     "slice." + NOT_EQUAL_NOTE + TOP_NOTE),
+    # No slice carries both, as before.
+    ([_slice_row("rare", 20, -0.05, kind="undefined"),
+      _slice_row("flat", 40, NAN, kind="none")],
+     None, " " + REFUSES_FOR_NO_FIGURE + TOP_NOTE),
+], ids=["plain", "tie", "tie-with-a-wide-one", "passed-over", "three-count",
+        "only-thin", "lowest-undefined", "two-undefined", "wholly-above",
+        "no-figure"])
+def test_the_slice_sentence_is_about_the_slice_the_rule_picked(
+    rows, named, sentence
+):
+    r = _slice_result(rows)
+    assert r.worst_slice == named
+    assert r.slice_is_distinguishable is (named is not None)
+    assert r.summary().endswith(sentence), r.summary()
+
+
+@pytest.mark.parametrize("top, named", [(0.6, False), (0.5999, True)])
+def test_a_slice_interval_that_ends_on_the_bound_is_not_below_it(top, named):
+    r = _slice_result([
+        _slice_row("a", 60, 0.1, -0.1, top), _slice_row("b", 60, 0.9, 0.8, 1.0),
+    ])
+    assert r.slice_is_distinguishable is named
+    assert (REFUSES_FOR_OVERLAP in r.summary()) is not named
+
+
+def _with_string_notes(result, notes):
+    """The same table with its notes in a nullable string column."""
+    table = result.by_slice.assign(note=pd.array(notes, dtype="string"))
+    return dataclasses.replace(result, by_slice=table)
+
+
+def test_a_missing_note_in_a_string_column_reads_as_no_note():
+    """A by_slice saved to CSV and read back with convert_dtypes holds its
+    empty notes as <NA> in a string column, and the slice rule raised on
+    it. Slice 'a' tops out at 0.3 on 60 items, below the 0.6 lower bound,
+    so it is named, as it is with the notes as plain strings."""
+    plain = _slice_result([
+        _slice_row("a", 60, 0.1, -0.1, 0.3), _slice_row("b", 60, 0.9, 0.8, 1.0),
+    ])
+    r = _with_string_notes(plain, [pd.NA, pd.NA])
+    assert r.worst_slice == "a"
+    assert r.slice_is_distinguishable is True
+    assert r.summary() == plain.summary()
+
+
+@pytest.mark.parametrize("note, named", [
+    (pd.NA, None), (NOTE_SLICE_IDENTICAL, "f"),
+], ids=["missing", "every-item-alike"])
+def test_a_string_note_column_keeps_the_fixed_reading(note, named):
+    """Slice 'f' has alpha -0.5 on 40 items and no interval. With the note
+    that every item is alike, that alpha is fixed and below the 0.6 bound,
+    so 'f' is named. With no note it is passed over, and 'b' sits above."""
+    built = _slice_result([
+        _slice_row("f", 40, -0.5, kind="fixed"),
+        _slice_row("b", 60, 0.9, 0.8, 1.0),
+    ])
+    r = _with_string_notes(built, [note, pd.NA])
+    assert r.worst_slice == named
+    assert r.slice_is_distinguishable is (named is not None)
+    assert isinstance(r.summary(), str)
+
+
+def test_an_undefined_slice_is_passed_over_whatever_its_size():
+    """300 items and 2 fails the judge missed. No interval comes back, so
+    nothing places the slice, and the larger failing one is still named."""
+    h, j, s = _with_slice("rare", [1] * 298 + [0] * 2, [1] * 300)
+    r = judge_validation(h, j, slices=s, seed=0)
+    rare = r.by_slice.iloc[0]
+    assert rare["slice"] == "rare" and np.isnan(rare["ci_high"])
+    assert r.worst_slice == "hard"
+    assert r.summary().endswith(
+        f" Slice 'rare' has a lower figure, {rare['agreement']:.3f} on 300 "
+        f"items, and was passed over because it has no interval."
+    )
+
+
+def test_a_fixed_slice_above_the_overall_bound_is_not_named():
+    """The judge can be bad enough everywhere that a fixed slice does not
+    stand out. The sentence does not say the slice sits below."""
+    r = _slice_result([
+        _slice_row("f", 40, -0.5, kind="fixed"),
+        _slice_row("flat", 40, NAN, kind="none"),
+    ], low=-0.6, high=-0.2)
+    assert r.worst_slice is None
+    assert r.summary().endswith(
+        " No slice can be placed below the -0.600 lower bound on the overall "
+        "figure, so the data cannot show that the judge does worse on any one "
+        "slice." + NOT_EQUAL_NOTE + TOP_NOTE
+    )
+
+
+def test_a_table_built_by_hand_without_notes_still_reads():
+    """0.6.0's rule read only the figures and the bounds, so a by_slice built
+    by hand with no note column worked. It still does, and with no note a
+    slice with no interval is passed over, since nothing says it is fixed."""
+    rows = [
+        _slice_row("f", 40, -0.5, kind="fixed"),
+        _slice_row("a", 60, 0.1, -0.1, 0.3), _slice_row("b", 60, 0.9, 0.8, 1.0),
+    ]
+    r = _slice_result([
+        {k: v for k, v in row.items() if k != "note"} for row in rows
+    ])
+    assert r.slice_is_distinguishable is True
+    assert r.worst_slice == "a"
+    assert r.summary().endswith(
+        " Slice 'a' agrees at 0.100 on 60 items, and its interval tops out at "
+        "0.300, clear of the 0.600 lower bound on the overall figure."
+        + HEADLINE + " Slice 'f' has a lower figure, -0.500 on 40 items, and "
+        "was passed over because it has no interval."
+    )
+    # With the note, the same slice is fixed and is the one named.
+    assert _slice_result(rows).worst_slice == "f"
+
+
+def test_the_slice_rule_needs_an_interval_on_the_overall_figure():
+    h, j, s = _with_slice("flip", [0] * 35, [1] * 35)
+    r = judge_validation(h, j, slices=s, n_boot=0)
+    assert r.slice_is_distinguishable is False
+    assert r.worst_slice is None
+    assert REFUSES_FOR_NO_INTERVAL in r.summary()
+
+
+def _brute_slice_rule(rows, low):
+    """The rule in a plain loop. Returns the slice to name, or None, and the
+    thin slice to call provisional, or None."""
+    best = {True: None, False: None}
+    for row in rows:
+        if row["agreement"] != row["agreement"]:
+            continue
+        if row["ci_high"] == row["ci_high"]:
+            counts = row["ci_high"] < low
+        else:
+            counts = (
+                row["note"] == NOTE_SLICE_IDENTICAL and row["agreement"] < low
+            )
+        if not counts:
+            continue
+        big = row["n_items"] >= SLICE_MINIMUM
+        if best[big] is None or row["agreement"] < best[big]["agreement"]:
+            best[big] = row
+    if best[True] is not None:
+        return best[True], None
+    return None, best[False]
+
+
+def test_every_slice_sentence_is_true_on_random_tables():
+    """Mixed tables, with each claim in the sentence checked against them."""
+    rng = np.random.default_rng(1107)
+    seen = set()
+    for _ in range(3000):
+        rows = []
+        for k in range(int(rng.integers(2, 7))):
+            kind = str(rng.choice(["interval", "fixed", "undefined", "none"],
+                                  p=[0.55, 0.15, 0.2, 0.1]))
+            count = int(rng.choice([2, 5, 12, 29, 30, 31, 80]))
+            # One decimal, so ties are common.
+            alpha = round(float(rng.uniform(-0.9, 1.0)), 1)
+            low = high = NAN
+            if kind == "fixed":
+                alpha = -1 + 1 / count
+            elif kind == "none":
+                alpha = NAN
+            elif kind == "interval":
+                low = alpha - float(rng.uniform(0.05, 0.6))
+                high = min(1.0, alpha + float(rng.uniform(0.05, 0.6)))
+            rows.append(_slice_row(f"s{k}", count, alpha, low, high, kind))
+        low = round(float(rng.uniform(-0.8, 0.8)), 2)
+        r = _slice_result(rows, low=low, high=low + 0.15)
+        table = list(r.by_slice.to_dict("records"))
+        by_name = {row["slice"]: row for row in table}
+        named, thin = _brute_slice_rule(table, low)
+        alphas = [x["agreement"] for x in table if x["agreement"] == x["agreement"]]
+
+        assert r.worst_slice == (named["slice"] if named else None)
+        assert r.slice_is_distinguishable is (named is not None)
+        text = r.summary()
+        assert ("provisional" in text) is (thin is not None)
+        assert (REFUSES_A_SLICE in text) is (named is None and thin is None)
+
+        lead = named or thin
+        if lead:
+            opened = re.search(r"(Worst slice|Slice) '(s\d)' agrees at", text)
+            assert opened.group(2) == lead["slice"]
+            lowest = sorted(alphas)
+            alone = len(lowest) == 1 or lowest[1] > lead["agreement"]
+            assert (opened.group(1) == "Worst slice") is (
+                named is not None and lowest[0] == lead["agreement"] and alone
+            )
+            seen.add(opened.group(1))
+            assert ("no resample can move that figure" in text) is (
+                lead["note"] == NOTE_SLICE_IDENTICAL
+            )
+        overlap = re.search(r"The lowest slice '(s\d)' runs up to", text)
+        if overlap:
+            row = by_name[overlap.group(1)]
+            assert row["agreement"] == min(alphas)
+            assert row["ci_high"] >= low and row["ci_low"] <= low + 0.15
+            seen.add("overlap")
+        if "No slice carries both" in text:
+            assert all(
+                row["ci_high"] != row["ci_high"]
+                and row["note"] != NOTE_SLICE_IDENTICAL
+                for row in table if row["agreement"] == row["agreement"]
+            )
+            seen.add("none")
+        if "No slice can be placed below" in text:
+            seen.add("universal")
+
+        def counts(row):
+            return _brute_slice_rule([row], low) != (None, None)
+
+        also = [
+            row for row in table
+            if lead and row is not lead and row["slice"] != lead["slice"]
+            and counts(row)
+            and (row["n_items"] >= 30) == (lead["n_items"] >= 30)
+        ]
+        one = re.search(r"Slice '(s\d)' sits below that bound too, on (\d+)", text)
+        many = re.search(r"(\d+) other slices of", text)
+        assert bool(one) is (len(also) == 1)
+        assert bool(many) is (len(also) > 1)
+        if one:
+            assert also[0]["slice"] == one.group(1)
+            assert also[0]["n_items"] == int(one.group(2))
+            seen.add("also-one")
+        if many:
+            assert int(many.group(1)) == len(also)
+            seen.add("also-many")
+
+        passed = [
+            row for row in table
+            if lead and row["slice"] != lead["slice"]
+            and row["agreement"] <= lead["agreement"]
+            and row["slice"] not in {x["slice"] for x in also}
+        ]
+        one = re.search(
+            r"Slice '(s\d)' has (a lower|the same) figure.*? was passed over "
+            r"because it ([^.]*)\.", text)
+        many = re.search(
+            r"(\d+) slices with figures as low or lower were passed over, "
+            r"because each ([^.]*)\.", text)
+        assert bool(one) is (len(passed) == 1)
+        assert bool(many) is (len(passed) > 1)
+        reasons = {
+            "holds fewer than 30 items":
+                lambda row: named is not None and row["n_items"] < 30,
+            "has no interval": lambda row: row["ci_high"] != row["ci_high"],
+            "has an interval that reaches that bound":
+                lambda row: row["ci_high"] >= low,
+        }
+        if one:
+            row = by_name[one.group(1)]
+            assert row["slice"] == passed[0]["slice"]
+            assert (one.group(2) == "a lower") is (
+                row["agreement"] < lead["agreement"]
+            )
+            assert reasons[one.group(3)](row)
+            seen.add("passed-one")
+        if many:
+            assert int(many.group(1)) == len(passed)
+            given = [k for k in reasons if k in many.group(2)]
+            assert given
+            for row in passed:
+                assert any(reasons[k](row) for k in given)
+            seen.add("passed-many")
+    assert seen == {
+        "Worst slice", "Slice", "overlap", "none", "universal", "also-one",
+        "also-many", "passed-one", "passed-many",
+    }
+
+
+def test_the_named_slice_does_not_depend_on_the_table_order():
+    """by_slice stays editable, and the lowest is found by its figure."""
+    h, j, s = _with_slice("swap", [0, 1] * 50, [1, 0] * 50)
+    r = judge_validation(h, j, slices=s, seed=0)
+    turned = dataclasses.replace(
+        r, by_slice=r.by_slice.iloc[::-1].reset_index(drop=True)
+    )
+    assert turned.worst_slice == r.worst_slice == "swap"
+    assert turned.summary() == r.summary()
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 11. Baseline ids of mixed types. Rater 7 entered as 7 in one
+# file and '7' in the other passed the one-rating-per-rater check and agreed
+# with itself, at human-human alpha 1.000.
+# --------------------------------------------------------------------------
+
+def _two_rater_baseline():
+    return pd.DataFrame({
+        "item_id": [0, 0, 1, 1, 2, 2, 3, 3],
+        "cluster_id": [0, 0, 1, 1, 2, 2, 3, 3],
+        "rater_id": [7, 8] * 4,
+        "rating": ["x", "x", "y", "y", "x", "y", "y", "y"],
+    })
+
+
+@pytest.mark.parametrize("column, row, text, other", [
+    ("rater_id", 1, "7", "7"),
+    ("cluster_id", 3, "1", "0"),
+    ("item_id", 3, "1", "0"),
+])
+def test_baseline_refuses_ids_of_mixed_types(column, row, text, other):
+    frame = _two_rater_baseline()
+    frame[column] = frame[column].astype(object)
+    frame.loc[row, column] = text
+    with pytest.raises(ValueError) as refused:
+        judge_validation(
+            ["x", "y", "x", "y"], ["x", "y", "y", "y"], item_ids=[0, 1, 2, 3],
+            human_baseline=frame, ties="category", seed=0,
+        )
+    assert str(refused.value) == (
+        f"human_baseline {column} must not mix strings with other types, got "
+        f"{text!r} (str) and {other} (int). Convert the column to one type, "
+        f"so that the same id cannot end up as two different ones."
+    )
+
+
+def test_baseline_refuses_item_ids_of_mixed_types():
+    """item 1 and item '1' passed the check that each item is named once."""
+    with pytest.raises(ValueError) as refused:
+        judge_validation(
+            ["x", "y", "x", "y", "x"], ["x", "y", "y", "y", "x"],
+            item_ids=[0, 1, 2, 3, "1"],
+            human_baseline=_two_rater_baseline(), ties="category", seed=0,
+        )
+    assert str(refused.value) == (
+        "item_ids must not mix strings with other types, got '1' (str) and 0 "
+        "(int). Convert the ids to one type, so that the same id cannot end "
+        "up as two different ones."
+    )
+
+
+def test_baseline_ids_of_one_kind_run():
+    """Text ids throughout, and whole numbers beside floats, as before."""
+    frame = _two_rater_baseline()
+    labels = (["x", "y", "x", "y"], ["x", "y", "y", "y"])
+    plain = judge_validation(
+        *labels, item_ids=[0, 1, 2, 3], human_baseline=frame,
+        ties="category", seed=0,
+    )
+    as_text = frame.assign(
+        **{c: frame[c].astype(str) for c in ("item_id", "cluster_id", "rater_id")}
+    )
+    texts = judge_validation(
+        *labels, item_ids=["0", "1", "2", "3"], human_baseline=as_text,
+        ties="category", seed=0,
+    )
+    floats = frame.assign(cluster_id=pd.Series(
+        [0, 0.0, 1, 1.0, 2, 2, 3, 3], dtype=object
+    ))
+    numbers_mixed = judge_validation(
+        *labels, item_ids=[0, 1, 2, 3], human_baseline=floats,
+        ties="category", seed=0,
+    )
+    assert texts.summary() == plain.summary() == numbers_mixed.summary()
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 11. The baseline bootstrap draws in blocks.
+# --------------------------------------------------------------------------
+
+def _clustered_baseline(n_items, n_clusters, seed, labels=("x", "y", "z")):
+    """Three humans and a judge, items in clusters of unequal size."""
+    rng = np.random.default_rng(seed)
+    truth = rng.integers(0, len(labels), n_items)
+
+    def noisy(rate):
+        miss = rng.random(n_items) < rate
+        return np.where(miss, rng.integers(0, len(labels), n_items), truth)
+
+    judge = noisy(0.2)
+    raters = [noisy(0.15) for _ in range(3)]
+    cluster = rng.integers(0, n_clusters, n_items)
+    names = np.array(labels, dtype=object)
+    frame = pd.DataFrame({
+        "item_id": np.tile(np.arange(n_items), 3),
+        "cluster_id": np.tile(cluster, 3),
+        "rater_id": np.repeat(["r1", "r2", "r3"], n_items),
+        "rating": names[np.concatenate(raters)],
+    })
+    return names[raters[0]], names[judge], frame
+
+
+def _full_matrix_interval(judge, frame, n_boot, seed, confidence=0.95):
+    """The interval from one index matrix over clusters, with each alpha
+    from its definition on the rows of every draw."""
+    codes, _ = pd.factorize(frame["cluster_id"])
+    n_clusters = int(codes.max()) + 1
+    idx = np.random.default_rng(seed).integers(
+        0, n_clusters, size=(n_boot, n_clusters)
+    )
+    values, rating = np.unique(
+        frame["rating"].to_numpy().astype(str), return_inverse=True
+    )
+    items = frame["item_id"].to_numpy()
+    judge_code = np.searchsorted(values, judge.astype(str))[items]
+
+    def alpha(pairs_a, pairs_b, weight, n_ratings):
+        # Ordered pairs within a unit, each weighted by 1 / (m - 1).
+        table = np.zeros((values.size, values.size))
+        np.add.at(table, (pairs_a, pairs_b), weight)
+        marginal = table.sum(axis=1)
+        n = marginal.sum()
+        assert n == pytest.approx(n_ratings)
+        observed = table.sum() - np.trace(table)
+        expected = (n ** 2 - (marginal ** 2).sum()) / (n - 1)
+        return 1 - observed / expected
+
+    by_cluster = [np.flatnonzero(codes == c) for c in range(n_clusters)]
+    out = []
+    for draw in idx:
+        rows = np.concatenate([by_cluster[c] for c in draw])
+        # Judge against each human label, two ratings to a unit.
+        h, j = rating[rows], judge_code[rows]
+        judge_human = alpha(np.r_[h, j], np.r_[j, h], 1.0, 2 * rows.size)
+        # Three humans to an item. Rows of an item sit n_items apart.
+        firsts = [by_cluster[c][by_cluster[c] < judge.size] for c in draw]
+        first = np.concatenate(firsts)
+        three = np.stack([rating[first + k * judge.size] for k in range(3)])
+        a = np.concatenate([three[p] for p in (0, 0, 1, 1, 2, 2)])
+        b = np.concatenate([three[p] for p in (1, 2, 0, 2, 0, 1)])
+        human_human = alpha(a, b, 0.5, 3 * first.size)
+        out.append(judge_human - human_human)
+    tail = 100 * (1 - confidence) / 2
+    return np.percentile(out, [tail, 100 - tail])
+
+
+@pytest.mark.parametrize("budget", [None, 1, 1000, 12345])
+def test_the_baseline_interval_is_the_same_in_any_block_size(
+    budget, monkeypatch
+):
+    import evalaudit.judge as judge_module
+
+    if budget is not None:
+        monkeypatch.setattr(judge_module, "_BLOCK_BUDGET", budget)
+    human, judge, frame = _clustered_baseline(90, 40, seed=3)
+    r = judge_validation(
+        human, judge, item_ids=np.arange(90), human_baseline=frame,
+        ties="category", n_boot=300, seed=17,
+    )
+    low, high = _full_matrix_interval(judge, frame, 300, seed=17)
+    assert r.baseline_ci_low == pytest.approx(low, abs=1e-12)
+    assert r.baseline_ci_high == pytest.approx(high, abs=1e-12)
+    assert r.baseline_n_boot_usable == 300
+
+
+def test_the_baseline_bootstrap_holds_memory_within_its_budget():
+    """One index matrix of every resample took 31 bytes for each cluster and
+    resample, so 4,000 clusters and 2,000 resamples peaked near 245 MB."""
+    import tracemalloc
+
+    n = 4000
+    rng = np.random.default_rng(0)
+    truth = rng.integers(0, 2, n)
+    sides = [np.where(rng.random(n) < 0.9, truth, 1 - truth) for _ in range(3)]
+    frame = pd.DataFrame({
+        "item_id": np.r_[np.arange(n), np.arange(n)],
+        "cluster_id": np.r_[np.arange(n), np.arange(n)],
+        "rater_id": ["x"] * n + ["y"] * n,
+        "rating": np.r_[sides[0], sides[1]],
+    })
+
+    def peak(**baseline):
+        tracemalloc.start()
+        try:
+            judge_validation(sides[0], sides[2], n_boot=2000, seed=0, **baseline)
+            return tracemalloc.get_traced_memory()[1] / 2 ** 20
+        finally:
+            tracemalloc.stop()
+
+    without = peak()
+    with_one = peak(item_ids=np.arange(n), human_baseline=frame, ties="category")
+    assert with_one < without + 40
+    assert with_one < 110
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 11. The docs give the rate at which a uniform judge gets a slice
+# named. The figures come from the table recorded in the study script.
+# --------------------------------------------------------------------------
+
+def _slice_study_rows():
+    text = (
+        Path(__file__).resolve().parents[1] / "examples"
+        / "slice_naming_study.py"
+    ).read_text(encoding="utf-8")
+    rows = {}
+    for line in text.splitlines():
+        m = re.match(
+            r"\s+(0\.\d\d)\s+(0\.\d\d)\s+(\d+)\s+(\d+) \| (\S+)\s+(\S+)", line
+        )
+        if m:
+            key = (float(m[1]), float(m[2]), int(m[3]), int(m[4]))
+            rows[key] = (float(m[5]), float(m[6]))
+    assert len(rows) == 19
+    return rows
+
+
+def test_the_slice_docs_give_the_measured_naming_rates():
+    rows = _slice_study_rows()
+    doc = JudgeValidation.slice_is_distinguishable.__doc__
+    for slices, items in ((5, 30), (10, 30), (20, 30), (40, 30), (10, 50)):
+        low, high = (
+            100 * rows[(accuracy, 0.5, slices, items)][0]
+            for accuracy in (0.85, 0.95)
+        )
+        assert re.search(
+            rf"^\s+{slices}\s+{items}\s+{low:.1f}%\s+{high:.1f}%$", doc, re.M
+        ), (slices, items)
+    flat = " ".join(doc.split())
+    for phrase in (
+        f"{100 * rows[(0.85, 0.2, 10, 30)][0]:.1f}% of evals at 10 slices of 30",
+        f"and {100 * rows[(0.85, 0.2, 40, 30)][0]:.1f}% at 40.",
+        f"With 100 items in each of 40 slices the rate was "
+        f"{100 * rows[(0.85, 0.5, 40, 100)][0]:.1f}%.",
+        "examples/slice_naming_study.py",
+    ):
+        assert phrase in flat, phrase
+    # The sentence on where the rate passes 5%, checked against every row.
+    above = {
+        (accuracy, slices) for (accuracy, ones, slices, items), (named, _)
+        in rows.items() if ones == 0.5 and items == 30 and named > 0.05
+    }
+    assert above == {(0.85, 20), (0.85, 40), (0.95, 40)}
+    assert (
+        "That is above 5% at 20 slices with the 85% judge, and at 40 slices "
+        "with either one."
+    ) in flat
+
+
+def test_the_slice_docs_give_the_measured_provisional_rates():
+    """A slice under 30 items is never named, and the summary calls it
+    provisional instead. That happens by chance far more often, and the docs
+    say how often, from the thin rows of the same study."""
+    rows = _slice_study_rows()
+    flat = " ".join(JudgeValidation.slice_is_distinguishable.__doc__.split())
+    thin = [
+        100 * rows[(0.85, 0.5, slices, items)][1]
+        for slices, items in ((10, 20), (20, 10), (40, 5))
+    ]
+    assert (
+        f"Thin slices are called provisional by chance far more often. With "
+        f"the 85% judge one was in {thin[0]:.1f}% of evals at 10 slices of 20 "
+        f"items, {thin[1]:.1f}% at 20 slices of 10 and {thin[2]:.1f}% at 40 "
+        f"slices of 5."
+    ) in flat
+    # No row of 30 items or more has a thin slice to call provisional.
+    assert all(
+        provisional == 0 for (_, _, _, items), (_, provisional) in rows.items()
+        if items >= 30
+    )
+    # The advice on when to check a named slice covers the lopsided row at
+    # 10 slices, which is above 5%.
+    assert rows[(0.85, 0.2, 10, 30)][0] > 0.05
+    assert "when there are 10 or more, check a named slice" in flat
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. Labels given as float32 or float16 are read as stored, the way
+# score_ci reads scores, and keep their type from every storage. A narrow
+# label and a wider number are one label when the wider number stored in
+# the narrow type gives the narrow label. float32 label arrays used to be
+# widened, so 0.7 read as 0.69999999 and missed a float64 0.7, while a
+# list of np.float32 was read at float32 precision. The two storages
+# disagreed.
+# --------------------------------------------------------------------------
+
+_NARROW_LABELS = {
+    "array": lambda v, kind: np.asarray(v, dtype=kind),
+    "Series": lambda v, kind: pd.Series(np.asarray(v, dtype=kind)),
+    "categorical Series": lambda v, kind: pd.Series(
+        np.asarray(v, dtype=kind)
+    ).astype("category"),
+    "list of scalars": lambda v, kind: list(np.asarray(v, dtype=kind)),
+    "masked array": lambda v, kind: np.ma.MaskedArray(np.asarray(v, dtype=kind)),
+    "0-d arrays": lambda v, kind: [np.array(x) for x in np.asarray(v, dtype=kind)],
+}
+
+
+def _judge_figures(r):
+    return (r.agreement, r.ci_low, r.ci_high, r.accuracy, r.n_items,
+            r.n_shared_labels)
+
+
+def _same_figures(r, expected):
+    # assert_equal counts NaN in the same place as equal.
+    np.testing.assert_equal(_judge_figures(r), _judge_figures(expected))
+
+
+@pytest.mark.parametrize("level", ["nominal", "ordinal", "interval"])
+@pytest.mark.parametrize("store", list(_NARROW_LABELS) + ["Float32 Series"])
+@pytest.mark.parametrize("kind", [np.float32, np.float16])
+def test_narrow_tenths_match_the_judges_float64_tenths(kind, store, level):
+    """Human labels in tenths come as float32 or float16 and the judge's as
+    float64. Each judge tenth stored in the narrow type gives the human's
+    narrow tenth, so the two are one label, from every storage. At the
+    nominal and ordinal levels the result is the one two float64 inputs
+    give. At the interval level distances are read between stored values,
+    so it is the one two inputs give with both in the narrow type."""
+    if store == "Float32 Series" and kind is np.float16:
+        pytest.skip("pandas has no Float16 dtype")
+    if store == "categorical Series" and kind is np.float16:
+        pytest.skip("pandas has no float16 categories")
+    rng = np.random.default_rng(6)
+    human = rng.integers(1, 8, 60) / 10
+    judge = np.where(rng.random(60) < 0.75, human, rng.integers(1, 8, 60) / 10)
+    assert set(judge.tolist()) <= set(human.tolist())
+    if level == "interval":
+        wide = (human.astype(kind).astype(float), judge.astype(kind).astype(float))
+    else:
+        wide = (human, judge)
+    expected = judge_validation(*wide, level=level, seed=0, n_boot=200)
+    if store == "Float32 Series":
+        given = pd.Series(human, dtype="Float32")
+    else:
+        given = _NARROW_LABELS[store](human, kind)
+    r = judge_validation(given, judge, level=level, seed=0, n_boot=200)
+    _same_figures(r, expected)
+    reference = kref.alpha(reliability_data=np.vstack(wide),
+                           level_of_measurement=level)
+    assert r.agreement == pytest.approx(reference, abs=1e-12)
+
+
+@pytest.mark.parametrize("level", ["nominal", "ordinal", "interval"])
+def test_float32_labels_read_alike_from_an_array_and_a_list(level):
+    """float32 0.7 and the next float32 above it are two stored values, so
+    two labels, from an array and from a list of np.float32 alike, and one
+    item in 40 disagrees. At the ordinal and interval levels they used to
+    be widened and read as two labels from an array, and read at 4 float32
+    ulps and merged into one from a list, so accuracy was 0.975 against
+    1.0. The figures are the ones the stored values give as float64
+    numbers, and here the ones the decimals they print as give, since one
+    label out of 80 differs and alpha does not depend on by how much."""
+    seven = np.float32(0.7)
+    above = np.nextafter(seven, np.float32(1))
+    human = np.full(40, seven)
+    judge = human.copy()
+    judge[0] = above
+    from_arrays = judge_validation(human, judge, level=level, seed=0, n_boot=200)
+    from_lists = judge_validation(list(human), list(judge), level=level, seed=0,
+                                  n_boot=200)
+    _same_figures(from_arrays, from_lists)
+    assert from_arrays.accuracy == 39 / 40
+    wide = judge_validation(human.astype(float), judge.astype(float),
+                            level=level, seed=0, n_boot=200)
+    _same_figures(from_arrays, wide)
+    decimals = judge_validation(
+        [0.7] * 40, [0.70000005] + [0.7] * 39, level=level, seed=0, n_boot=200,
+    )
+    _same_figures(from_arrays, decimals)
+
+
+@pytest.mark.parametrize("kind", [np.float32, np.float16])
+def test_a_narrow_human_baseline_matches_the_judges_float64_labels(kind):
+    """The baseline frame's ratings are read as the judge's labels are, so
+    the judge's float64 0.1 stored in the narrow type gives the frame's
+    0.1, and the two are one label. The labels first and second are coded
+    0.1 and 0.2. Every figure, the headline and the baseline, is the one
+    float64 labels give, since the baseline is nominal."""
+    frame, judge_labels = judge_a_little_ahead_in_every_cluster()
+    code = {"first": 0.1, "second": 0.2}
+    frame = frame.assign(rating=frame["rating"].map(code).astype(float))
+    judge_labels = judge_labels.map(code).astype(float)
+    expected = validate_with_baseline(frame, judge_labels, ties="category")
+    narrow = frame.assign(rating=frame["rating"].astype(kind))
+    assert not np.array_equal(narrow["rating"].to_numpy(dtype=float),
+                              frame["rating"].to_numpy())
+    result = validate_with_baseline(narrow, judge_labels, ties="category")
+    np.testing.assert_equal(every_figure(result), every_figure(expected))
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. The rule for float32 and float16 labels worked through the cases
+# that broke the rules before it.
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("level", ["nominal", "ordinal", "interval"])
+@pytest.mark.parametrize("kind", [np.float16, np.float32])
+def test_narrow_labels_beside_their_float64_copy_agree_on_every_item(kind, level):
+    """The judge's labels are the human's float16 or float32 labels widened
+    to float64, the same stored numbers. Each pair is one label, so
+    accuracy and alpha are 1, as for the float64 copy beside itself.
+    Reading the narrow side as the decimals it prints as gave accuracy 0
+    at the nominal level."""
+    human = np.random.default_rng(0).choice([0.1, 0.2, 0.3, 0.7], 60).astype(kind)
+    copy = human.astype(float)
+    r = judge_validation(human, copy, level=level, seed=0, n_boot=100)
+    expected = judge_validation(copy, copy, level=level, seed=0, n_boot=100)
+    _same_figures(r, expected)
+    assert r.accuracy == 1.0
+    assert r.agreement == 1.0
+    _same_figures(judge_validation(list(human), list(copy), level=level,
+                                   seed=0, n_boot=100), expected)
+
+
+@pytest.mark.parametrize("level", ["nominal", "ordinal", "interval"])
+@pytest.mark.parametrize("kind", [np.float16, np.float32])
+def test_narrow_labels_read_alike_from_an_array_and_a_list(kind, level):
+    """Every storage of the same narrow labels gives the same figures, an
+    array, a list of numpy values and a list mixed with plain floats that
+    the narrow type stores as the same values."""
+    rng = np.random.default_rng(7)
+    tenths = rng.integers(1, 8, 50) / 10
+    judge = np.where(rng.random(50) < 0.7, tenths, rng.integers(1, 8, 50) / 10)
+    human = tenths.astype(kind)
+    from_array = judge_validation(human, judge, level=level, seed=0, n_boot=100)
+    _same_figures(judge_validation(list(human), list(judge), level=level,
+                                   seed=0, n_boot=100), from_array)
+    mixed = [human[i] if i % 2 else float(tenths[i]) for i in range(50)]
+    _same_figures(judge_validation(mixed, judge, level=level, seed=0,
+                                   n_boot=100), from_array)
+
+
+@pytest.mark.parametrize("given", ["array.array", "memoryview"])
+def test_a_buffer_of_float32_labels_is_read_as_float32(given):
+    """array.array('f') and a memoryview of a float32 array carry their type
+    through the buffer protocol. Read value by value, each label came out
+    as a Python float, 0.699999988 for 0.7, which missed the judge's
+    float32 0.7 given in a list."""
+    import array
+
+    labels = np.random.default_rng(3).choice([0.1, 0.3, 0.7], 40).astype(np.float32)
+    held = (array.array("f", labels.tolist()) if given == "array.array"
+            else memoryview(labels))
+    for level in ("nominal", "interval"):
+        r = judge_validation(held, list(labels), level=level, seed=0, n_boot=100)
+        assert r.accuracy == 1.0
+        _same_figures(r, judge_validation(labels, labels, level=level, seed=0,
+                                          n_boot=100))
+        _same_figures(judge_validation(held, labels.astype(float), level=level,
+                                       seed=0, n_boot=100), r)
+
+
+def test_a_baseline_column_of_0d_arrays_is_read_as_the_values_they_hold():
+    """rater_agreement reads a rating held in a 0-d array as the value it
+    holds, and so does the human baseline now. It refused the column."""
+    n = 8
+    truth = np.array([0.1, 0.2, 0.3, 0.1, 0.2, 0.3, 0.1, 0.2])
+    rows = [(f"q{i}", f"c{i // 2}", r, truth[i]) for i in range(n)
+            for r in ("h1", "h2")]
+    base = pd.DataFrame(rows, columns=["item_id", "cluster_id", "rater_id",
+                                       "rating"])
+    ids = [f"q{i}" for i in range(n)]
+    expected = judge_validation(truth, truth, item_ids=ids, human_baseline=base,
+                                ties="category", seed=0, n_boot=50)
+    for wrap in (lambda v: np.array(v), lambda v: np.array(np.float32(v))):
+        held = base.assign(rating=pd.Series([wrap(v) for v in base["rating"]],
+                                            dtype=object))
+        r = judge_validation(truth, truth, item_ids=ids, human_baseline=held,
+                             ties="category", seed=0, n_boot=50)
+        np.testing.assert_equal(every_figure(r), every_figure(expected))
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 round 6. The refusal for labels that mix strings with other values
+# printed a string held in a 0-d array as np.str_('a') (str_), in
+# judge_validation's human and judge and in a human_baseline rating column.
+# It prints the plain Python value and type, as for a plain string.
+# --------------------------------------------------------------------------
+
+_MIXED_TAIL = (
+    "Convert them to one type first, because a string and a number that "
+    "look alike cannot be matched without guessing."
+)
+
+
+@pytest.mark.parametrize("held", [np.array, np.str_, str],
+                         ids=["0-d array", "numpy string", "plain string"])
+@pytest.mark.parametrize("side", ["human", "judge"])
+def test_a_mixed_label_refusal_prints_the_plain_string(side, held):
+    text = [held("a"), 0.2, 0.1, 0.2]
+    numbers = [0.1, 0.2, 0.1, 0.2]
+    human, judge = (text, numbers) if side == "human" else (numbers, text)
+    with pytest.raises(ValueError) as refused:
+        judge_validation(human, judge, seed=0, n_boot=50)
+    assert str(refused.value) == (
+        f"{side} must not mix strings with other values at level='nominal', "
+        f"got 'a' (str) and 0.2 (float). {_MIXED_TAIL}"
+    )
+
+
+@pytest.mark.parametrize("held", [np.array, np.str_, str],
+                         ids=["0-d array", "numpy string", "plain string"])
+def test_a_text_baseline_refusal_prints_the_plain_string(held):
+    """A baseline whose ratings are text beside numeric judge labels."""
+    truth = [0.1, 0.2, 0.3, 0.1, 0.2, 0.3, 0.1, 0.2]
+    rows = [(f"q{i}", f"c{i // 2}", r, held(str(truth[i])))
+            for i in range(8) for r in ("h1", "h2")]
+    base = pd.DataFrame(rows, columns=["item_id", "cluster_id", "rater_id",
+                                       "rating"])
+    base["rating"] = pd.Series(list(base["rating"]), dtype=object)
+    with pytest.raises(ValueError) as refused:
+        judge_validation(truth, truth, item_ids=[f"q{i}" for i in range(8)],
+                         human_baseline=base, ties="category", seed=0,
+                         n_boot=50)
+    assert str(refused.value) == (
+        f"rating must not mix strings with other values at level='nominal', "
+        f"got '0.1' (str) and 0.1 (float). {_MIXED_TAIL}"
+    )
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 round 6. A wider number is the same label as a float32 label when it
+# stored as float32 gives that label. Two float64 labels that both store as
+# one float32 label are one label when that float32 label is among the
+# labels a figure reads, and two labels when it is not. A slice's figures
+# read the slice's labels. Expected figures are counted by hand and come
+# from krippendorff on labels merged by hand.
+# --------------------------------------------------------------------------
+
+_CAST = float(np.float32(0.1))  # 0.10000000149011612, a float64
+
+
+@pytest.mark.parametrize("extra, matches, merged", [
+    (None, 4, False),
+    ((np.float32(0.1), 0.1), 6, True),
+    ((0.1, 0.1), 5, False),
+], ids=["no float32", "float32 0.1", "float64 0.1"])
+def test_two_float64_labels_are_one_beside_a_float32_label(extra, matches,
+                                                           merged):
+    human = [_CAST, 0.2, 0.3, 0.2, 0.3, 0.2]
+    judge = [0.1, 0.2, 0.3, 0.3, 0.3, 0.2]
+    if extra is not None:
+        human.append(extra[0])
+        judge.append(extra[1])
+    # Merged, every label that stores as the float32 0.1 is 0.1.
+    by_hand = [0.1 if merged and float(v) == _CAST else float(v) for v in human]
+    r = judge_validation(human, judge, seed=0, n_boot=50)
+    assert r.accuracy == pytest.approx(matches / len(human), abs=1e-12)
+    reference = kref.alpha(reliability_data=np.array([by_hand, judge],
+                                                     dtype=float),
+                           level_of_measurement="nominal")
+    assert r.agreement == pytest.approx(reference, abs=1e-12)
+
+
+def test_a_slice_looks_for_the_float32_label_within_the_slice():
+    """The float32 0.1 sits in slice y. The headline reads it, so _CAST and
+    0.1 are one label there and item 0 matches. Slice x does not, so item 0
+    is a miss there."""
+    human = [_CAST, 0.2, 0.3, 0.2, 0.3, 0.2, np.float32(0.1), 0.2, 0.3, 0.2]
+    judge = [0.1, 0.2, 0.3, 0.3, 0.3, 0.2, 0.1, 0.2, 0.3, 0.2]
+    slices = ["x"] * 6 + ["y"] * 4
+    r = judge_validation(human, judge, slices=slices, seed=0, n_boot=50)
+    assert r.accuracy == pytest.approx(9 / 10, abs=1e-12)
+    merged = [0.1, 0.2, 0.3, 0.2, 0.3, 0.2, 0.1, 0.2, 0.3, 0.2]
+    assert r.agreement == pytest.approx(kref.alpha(
+        reliability_data=np.array([merged, judge]),
+        level_of_measurement="nominal",
+    ), abs=1e-12)
+    x = r.by_slice.set_index("slice").loc["x"]
+    assert x["accuracy"] == pytest.approx(4 / 6, abs=1e-12)
+    assert x["agreement"] == pytest.approx(kref.alpha(
+        reliability_data=np.array([[_CAST] + merged[1:6], judge[:6]]),
+        level_of_measurement="nominal",
+    ), abs=1e-12)
+
+
+def test_the_judge_docstring_states_the_cross_type_label_rule():
+    doc = " ".join(judge_validation.__doc__.split())
+    assert "0.10000000149011612 beside a float32 0.1" in doc
+    assert "within the slice" in doc
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 round 6. length_bias read a length given as bytes as a number, so
+# b'11111' became 11111.0, as on 0.6.0. Bytes are refused with the row.
+# --------------------------------------------------------------------------
+
+def _length_rows():
+    rng = np.random.default_rng(0)
+    lengths = rng.integers(100, 400, size=(40, 2)).astype(float)
+    picks = (lengths[:, 0] > lengths[:, 1]).astype(int)
+    picks[:5] = 1 - picks[:5]
+    return picks, [list(row) for row in lengths]
+
+
+_BYTES_TAIL = (
+    "Bytes are never read as numbers. Count the characters in each answer "
+    "and pass the counts."
+)
+
+
+@pytest.mark.parametrize("cell", [
+    b"11111", bytearray(b"11111"), np.bytes_(b"11111"), memoryview(b"11111"),
+    np.array(b"11111"), np.array(b"11111", dtype=object),
+    np.array([b"11111"]),
+], ids=["bytes", "bytearray", "numpy bytes", "memoryview", "0-d array",
+        "0-d object array", "one-element array"])
+def test_a_length_given_as_bytes_is_refused(cell):
+    picks, rows = _length_rows()
+    rows[3][0] = cell
+    with pytest.raises(ValueError) as refused:
+        length_bias(picks, rows)
+    assert str(refused.value) == (
+        f"lengths must be numbers, got the bytes b'11111' in row 3 counting "
+        f"from 0. {_BYTES_TAIL}"
+    )
+
+
+def test_lengths_given_as_bytes_are_refused_from_an_array_and_a_frame():
+    picks, rows = _length_rows()
+    as_bytes = np.array([[str(int(v)).encode() for v in row] for row in rows])
+    assert as_bytes.dtype.kind == "S"
+    first = as_bytes[0, 0].item()
+    expected = (
+        f"lengths must be numbers, got the bytes {first!r} in 40 of 40 rows, "
+        f"the first in row 0 counting from 0. {_BYTES_TAIL}"
+    )
+    for given in (as_bytes, pd.DataFrame(as_bytes.astype(object),
+                                         columns=["a", "b"])):
+        with pytest.raises(ValueError) as refused:
+            length_bias(picks, given)
+        assert str(refused.value) == expected
+    # The same counts as numbers are read as before.
+    assert length_bias(picks, as_bytes.astype(float)).n == 40
+    doc = " ".join(length_bias.__doc__.split())
+    assert "A length given as bytes is refused, b'11111' included" in doc
+
+
+def test_an_answer_given_as_bytes_is_quoted_briefly_as_bytes():
+    text = b"The patient said " + b"more " * 2000
+    with pytest.raises(ValueError) as refused:
+        length_bias([1, 0], [[400, 380], [text, 420]])
+    message = str(refused.value)
+    assert message.startswith(
+        "lengths must be numbers, got the bytes b'The patient said "
+    )
+    assert message.endswith(f"... in row 1 counting from 0. {_BYTES_TAIL}")
+    assert len(message) < 200
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 round 7. A numpy void holds raw bytes, and numpy reads
+# np.void(b'11111') as 11111.0, as float() does. So length_bias fitted it
+# as a length, as on 0.6.0. score_ci refuses such a value. length_bias now
+# refuses it as bytes, as it refuses b'11111', and so a memoryview of a
+# numpy array of bytes or of voids.
+# --------------------------------------------------------------------------
+
+def test_a_length_given_as_a_numpy_void_is_refused_as_score_ci_refuses_it():
+    from evalaudit import score_ci
+
+    cell = np.void(b"11111")
+    # Why it has to be refused by name. numpy's cast reads it as a number.
+    assert np.array([cell, 1.0], dtype=object).astype(float)[0] == 11111.0
+    with pytest.raises(ValueError, match="got a value of type void"):
+        score_ci([np.void(b"11"), 1.0, 2.0, 3.0], method="t")
+    picks, rows = _length_rows()
+    rows[3][0] = cell
+    with pytest.raises(ValueError) as refused:
+        length_bias(picks, rows)
+    assert str(refused.value) == (
+        f"lengths must be numbers, got the bytes b'11111' in row 3 counting "
+        f"from 0. {_BYTES_TAIL}"
+    )
+    doc = " ".join(length_bias.__doc__.split())
+    assert "a numpy void" in doc
+
+
+@pytest.mark.parametrize("cell", [
+    np.array(b"11111", dtype="V5"), np.array([b"11111"], dtype="V5"),
+    np.array(np.void(b"11111"), dtype=object),
+    memoryview(np.array([b"11111"])), memoryview(np.array(b"11111")),
+    memoryview(np.array([b"11111"], dtype="V5")),
+    memoryview(np.array(b"11111", dtype="V5")),
+], ids=["0-d void array", "one-element void array",
+        "0-d object array holding a void", "memoryview of a bytes array",
+        "memoryview of a 0-d bytes array", "memoryview of a void array",
+        "memoryview of a 0-d void array"])
+def test_a_length_held_as_void_or_in_a_view_of_bytes_is_refused(cell):
+    picks, rows = _length_rows()
+    rows[3][0] = cell
+    with pytest.raises(ValueError) as refused:
+        length_bias(picks, rows)
+    assert str(refused.value) == (
+        f"lengths must be numbers, got the bytes b'11111' in row 3 counting "
+        f"from 0. {_BYTES_TAIL}"
+    )
+
+
+def test_voids_in_several_rows_are_counted_and_numbers_still_read():
+    picks, rows = _length_rows()
+    for row in (5, 17, 30):
+        rows[row][1] = np.void(str(int(rows[row][1])).encode())
+    first = str(int(_length_rows()[1][5][1])).encode()
+    with pytest.raises(ValueError) as refused:
+        length_bias(picks, rows)
+    assert str(refused.value) == (
+        f"lengths must be numbers, got the bytes {first!r} in 3 of 40 rows, "
+        f"the first in row 5 counting from 0. {_BYTES_TAIL}"
+    )
+    # A void with no bytes that read as a number is refused the same way,
+    # where it used to get the generic message.
+    picks, rows = _length_rows()
+    rows[0][0] = np.void(5)
+    with pytest.raises(ValueError) as refused:
+        length_bias(picks, rows)
+    assert str(refused.value) == (
+        "lengths must be numbers, got the bytes b'\\x00\\x00\\x00\\x00\\x00' "
+        f"in row 0 counting from 0. {_BYTES_TAIL}"
+    )
+    # Plain numbers read as before.
+    picks, rows = _length_rows()
+    assert length_bias(picks, rows).n == 40
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 round 8. length_bias read a string that spells a number, such as
+# '11111' or np.str_('11111'), as that number, as 0.6.0 did. score_ci
+# refuses strings, and lengths now follow it. The refusal names the row and
+# the column. A memoryview of numbers was refused with a message that
+# printed a memory address, and one whose raw bytes spell digits was read as
+# those digits. Python's float() reads any value that has no __float__ and
+# exposes a buffer as the text its raw bytes spell, so such a value is now
+# refused by its type, with the row. No length refusal prints a memory
+# address or a default object repr.
+# --------------------------------------------------------------------------
+
+import array  # noqa: E402
+import ctypes  # noqa: E402
+
+_STRING_TAIL = (
+    "Strings are never read as lengths, '1' included. Pass the counts as "
+    "numbers."
+)
+_KIND_TAIL = "Count the characters in each answer and pass the counts."
+
+
+def _string_refusal(text, where):
+    return (
+        f"lengths must be numbers, got the string {text!r} {where}. "
+        f"{_STRING_TAIL}"
+    )
+
+
+def _kind_refusal(kind, where):
+    return (
+        f"lengths must be numbers, got a value of type {kind} {where}. "
+        f"{_KIND_TAIL}"
+    )
+
+
+def _length_refusal(picks, lengths):
+    with pytest.raises(ValueError) as refused:
+        length_bias(picks, lengths)
+    return str(refused.value)
+
+
+def _held_in_object(value):
+    """``value`` inside a 0-d object array."""
+    held = np.empty((), dtype=object)
+    held[()] = value
+    return held
+
+
+_STRING_CELLS = {
+    "str": "11111",
+    "numpy str": np.str_("11111"),
+    "0-d array": np.array("11111"),
+    "one-element array": np.array(["11111"]),
+    "one-element 2-D array": np.array([["11111"]]),
+    "0-d object array": _held_in_object("11111"),
+    "one-element object array": np.array(["11111"], dtype=object),
+    "0-d object array holding numpy str": _held_in_object(np.str_("11111")),
+    "nested object arrays": _held_in_object(
+        _held_in_object(np.array("11111"))
+    ),
+    "masked 0-d array, not masked": np.ma.array("11111", mask=False),
+}
+
+
+@pytest.mark.parametrize("cell", list(_STRING_CELLS.values()),
+                         ids=list(_STRING_CELLS))
+@pytest.mark.parametrize("row, column", [(3, 0), (7, 1)])
+def test_a_length_given_as_a_numeric_string_is_refused_with_row_and_column(
+    cell, row, column
+):
+    from evalaudit import score_ci
+
+    # Why. score_ci never reads a string as a score.
+    with pytest.raises(ValueError, match="Strings are never read as scores"):
+        score_ci(["11", 1.0, 2.0, 3.0], method="t")
+    picks, rows = _length_rows()
+    rows[row][column] = cell
+    expected = _string_refusal(
+        "11111", f"in row {row}, column {column}, counting from 0"
+    )
+    assert _length_refusal(picks, rows) == expected
+    assert _length_refusal(picks, [tuple(r) for r in rows]) == expected
+    assert _length_refusal(picks, np.array(rows, dtype=object)) == expected
+    assert _length_refusal(
+        picks, pd.DataFrame(np.array(rows, dtype=object), columns=["a", "b"])
+    ) == expected
+
+
+@pytest.mark.parametrize("text", [
+    "", "nan", " 12 ", "inf", "-5", "1e3", "long", "0", "١٢",
+])
+def test_every_string_is_refused_as_a_string_whatever_it_spells(text):
+    """'nan' used to be refused as missing, '-5' as negative, and ' 12 '
+    and Arabic-Indic digits were read as 12. Each is a string."""
+    picks, rows = _length_rows()
+    rows[3][0] = text
+    assert _length_refusal(picks, rows) == _string_refusal(
+        text, "in row 3, column 0, counting from 0"
+    )
+
+
+def _counts_as_text(rows):
+    return np.array([[str(int(v)) for v in row] for row in rows])
+
+
+def test_lengths_given_wholly_as_strings_are_refused_in_every_container():
+    picks, rows = _length_rows()
+    text = _counts_as_text(rows)
+    assert text.dtype.kind == "U"
+    expected = _string_refusal(
+        str(text[0, 0]),
+        "in 40 of 40 rows, the first in row 0, columns 0 and 1, counting "
+        "from 0",
+    )
+    frame = pd.DataFrame(text, columns=["a", "b"])
+    containers = {
+        "array": text,
+        "object array": text.astype(object),
+        "masked array": np.ma.array(text, mask=np.zeros(text.shape, bool)),
+        "list of lists": text.tolist(),
+        "list of tuples": [tuple(row) for row in text.tolist()],
+        "list of array rows": list(text),
+        "numpy str cells": [[np.str_(v) for v in row] for row in text],
+        "frame": frame,
+        "object frame": frame.astype(object),
+        "string dtype frame": frame.astype(pd.StringDtype("python")),
+        "categorical frame": frame.astype("category"),
+        "memoryview of the array": memoryview(text),
+    }
+    for name, given in containers.items():
+        assert _length_refusal(picks, given) == expected, name
+    # The same counts as numbers are read as before.
+    assert length_bias(picks, text.astype(float)).n == 40
+
+
+def test_a_string_column_beside_a_number_column_is_named():
+    picks, rows = _length_rows()
+    numbers = np.array(rows)
+    frame = pd.DataFrame({
+        "a": numbers[:, 0],
+        "b": pd.array([str(int(v)) for v in numbers[:, 1]], dtype="string"),
+    })
+    assert _length_refusal(picks, frame) == _string_refusal(
+        str(int(numbers[0, 1])),
+        "in 40 of 40 rows, the first in row 0, column 1, counting from 0",
+    )
+    mixed = pd.DataFrame(numbers, columns=["a", "b"]).astype(object)
+    mixed.loc[7, "b"] = np.str_("11111")
+    mixed.loc[20, "a"] = "300"
+    assert _length_refusal(picks, mixed) == _string_refusal(
+        "11111", "in 2 of 40 rows, the first in row 7, column 1, counting "
+        "from 0"
+    )
+
+
+def test_a_row_given_as_strings_is_refused_with_its_row():
+    picks, rows = _length_rows()
+    rows[3] = np.array(["11111", "200"])
+    assert _length_refusal(picks, rows) == _string_refusal(
+        "11111", "in row 3, columns 0 and 1, counting from 0"
+    )
+    picks, rows = _length_rows()
+    rows[3] = pd.Series(["11111", 200], dtype=object)
+    assert _length_refusal(picks, rows) == _string_refusal(
+        "11111", "in row 3, column 0, counting from 0"
+    )
+
+
+def test_an_answer_text_as_a_length_is_refused_as_a_string_and_cut():
+    text = "The patient said " + "more " * 2000
+    message = _length_refusal([1, 0], [[400, 380], [text, 420]])
+    assert message.startswith(
+        "lengths must be numbers, got the string 'The patient said "
+    )
+    assert message.endswith(
+        f"...' in row 1, column 0, counting from 0. {_STRING_TAIL}"
+    )
+    assert len(message) < 200
+
+
+def test_a_generator_of_rows_holding_a_string_is_refused_before_reading():
+    """A generator of rows is refused as a whole, so no value in it is read
+    as a length, a string included."""
+    picks, rows = _length_rows()
+    rows[3][0] = "11111"
+    for given in ((row for row in rows), map(list, rows)):
+        message = _length_refusal(picks, given)
+        assert message.startswith(
+            "lengths must have two columns, one per option, got a"
+        )
+
+
+def test_audit_passes_the_string_refusal_on():
+    from evalaudit import audit
+
+    picks, rows = _length_rows()
+    rows[3][0] = np.str_("11111")
+    with pytest.raises(ValueError) as refused:
+        audit(judge={"preferences": picks, "lengths": rows},
+              config={"seed": 0})
+    assert str(refused.value) == _string_refusal(
+        "11111", "in row 3, column 0, counting from 0"
+    )
+
+
+def test_the_length_docstring_says_strings_are_refused():
+    doc = " ".join(length_bias.__doc__.split())
+    assert "A length given as a string is refused, '11111' included" in doc
+    assert "A memoryview of numbers is refused" in doc
+
+
+def _digits_in_raw_bytes():
+    """An int32 whose four raw bytes spell '1234'. float() reads a value
+    with no __float__ that exposes a buffer as the text of its bytes."""
+    value = int.from_bytes(b"1234", "little")
+    assert float(memoryview(np.array([value], dtype="<i4"))) == 1234.0
+    return value
+
+
+_VIEW_CELLS = {
+    "float64": memoryview(np.array([11111.0])),
+    "0-d float64": memoryview(np.array(11111.0)),
+    "big-endian int32": memoryview(np.array([11111], dtype=">i4")),
+    "bool": memoryview(np.array([True])),
+    "unicode": memoryview(np.array(["11111"])),
+    "array.array": memoryview(array.array("d", [11111.0])),
+    "raw bytes that spell digits": memoryview(
+        np.array([int.from_bytes(b"1234", "little")], dtype="<i4")
+    ),
+    "inside an object array": _held_in_object(
+        memoryview(np.array([11111.0]))
+    ),
+}
+
+
+@pytest.mark.parametrize("cell", list(_VIEW_CELLS.values()),
+                         ids=list(_VIEW_CELLS))
+@pytest.mark.parametrize("row, column", [(3, 0), (7, 1)])
+def test_a_length_given_as_a_memoryview_of_numbers_is_refused_by_kind(
+    cell, row, column
+):
+    _digits_in_raw_bytes()
+    picks, rows = _length_rows()
+    rows[row][column] = cell
+    expected = _kind_refusal("memoryview", f"in row {row} counting from 0")
+    for given in (rows, np.array(rows, dtype=object),
+                  pd.DataFrame(np.array(rows, dtype=object))):
+        message = _length_refusal(picks, given)
+        assert message == expected
+        assert "0x" not in message
+
+
+@pytest.mark.parametrize("cell, kind", [
+    (array.array("i", [int.from_bytes(b"1234", "little")]), "array"),
+    (array.array("d", [11111.0]), "array"),
+    (ctypes.c_int32(int.from_bytes(b"1234", "little")),
+     type(ctypes.c_int32()).__name__),
+    (ctypes.c_double(122.0), "c_double"),
+], ids=["int array.array", "float array.array", "ctypes int", "ctypes float"])
+def test_a_length_read_through_its_raw_bytes_is_refused_by_kind(cell, kind):
+    picks, rows = _length_rows()
+    rows[3][0] = cell
+    assert _length_refusal(picks, rows) == _kind_refusal(
+        kind, "in row 3 counting from 0"
+    )
+
+
+@pytest.mark.parametrize("cell", [
+    array.array("B", b"11111"), array.array("b", b"11111"),
+    (ctypes.c_char * 5)(*b"11111"),
+], ids=["unsigned array.array", "signed array.array", "ctypes chars"])
+def test_bytes_held_in_another_buffer_are_refused_as_bytes(cell):
+    picks, rows = _length_rows()
+    rows[3][0] = cell
+    assert _length_refusal(picks, rows) == (
+        f"lengths must be numbers, got the bytes b'11111' in row 3 counting "
+        f"from 0. {_BYTES_TAIL}"
+    )
+
+
+def test_memoryviews_in_several_rows_are_counted():
+    picks, rows = _length_rows()
+    for row in (5, 17, 30):
+        rows[row][1] = memoryview(np.array([rows[row][1]]))
+    assert _length_refusal(picks, rows) == _kind_refusal(
+        "memoryview", "in 3 of 40 rows, the first in row 5 counting from 0"
+    )
+
+
+class _NoRepr:
+    """A class that keeps object's repr, which prints a memory address."""
+
+
+@pytest.mark.parametrize("cell, kind", [
+    (object(), "object"), (_NoRepr(), "_NoRepr"), (lambda: 1, "function"),
+    ((x for x in [1]), "generator"), ([object()], "list"),
+    ({"a": object()}, "dict"), (pd.Series([122.0]), "Series"),
+    (np.array([[1, 2], [3, 4]]), "ndarray"),
+], ids=["object", "class without repr", "function", "generator",
+        "list holding an object", "dict holding an object",
+        "one-element Series", "2-D array"])
+def test_a_length_refusal_never_prints_a_memory_address(cell, kind):
+    """A value whose repr holds a memory address, or runs over more than
+    one line, is named by its type, with the row."""
+    picks, rows = _length_rows()
+    rows[3][0] = cell
+    message = _length_refusal(picks, rows)
+    assert message == _kind_refusal(kind, "in row 3 counting from 0")
+    assert "0x" not in message
+    assert "\n" not in message
+
+
+def test_values_named_by_type_in_several_rows_are_counted():
+    picks, rows = _length_rows()
+    rows[4][0] = object()
+    rows[9][1] = object()
+    # A tuple further down prints as it is, and is not counted with them.
+    rows[12][0] = (1, 2)
+    assert _length_refusal(picks, rows) == _kind_refusal(
+        "object", "in 2 of 40 rows, the first in row 4 counting from 0"
+    )
+
+
+def test_lengths_given_as_one_memoryview_of_numbers_read_as_the_array():
+    """0.6.0 read a 2-D memoryview of an array of numbers as that array. The
+    0.7.0 reader listed its rows to look for masks, which a memoryview of
+    more than one dimension cannot do."""
+    picks, rows = _length_rows()
+    numbers = np.array(rows)
+    expected = length_bias(picks, numbers)
+    for given in (numbers, numbers.astype(np.int64),
+                  numbers.astype(np.float32)):
+        r = length_bias(picks, memoryview(np.ascontiguousarray(given)))
+        assert r.summary() == expected.summary()
+        assert r.coefficient == expected.coefficient
+        assert (r.ci_low, r.ci_high) == (expected.ci_low, expected.ci_high)
+        assert r.p_value == expected.p_value
+    as_bytes = np.array([[str(int(v)).encode() for v in row] for row in rows])
+    assert _length_refusal(picks, memoryview(as_bytes)) == (
+        f"lengths must be numbers, got the bytes {as_bytes[0, 0].item()!r} "
+        f"in 40 of 40 rows, the first in row 0 counting from 0. "
+        f"{_BYTES_TAIL}"
+    )
+
+
+@pytest.mark.parametrize("make", [
+    lambda: "11111", lambda: b"11111", lambda: np.void(b"11111"),
+    lambda: memoryview(np.array([11111.0])), lambda: object(),
+    lambda: np.array((11111.0,), dtype=[("x", "f8")])[()],
+    lambda: array.array("d", [1.0]), lambda: [object()],
+    lambda: pd.Series([1.0, 2.0]), lambda: (1, 2), lambda: 1 + 2j,
+    lambda: frozenset({object()}),
+], ids=["str", "bytes", "void", "memoryview", "object", "record",
+        "array.array", "list", "Series", "tuple", "complex", "frozenset"])
+@pytest.mark.parametrize("row, column", [(0, 0), (39, 1)])
+def test_no_length_refusal_prints_an_address_or_a_default_repr(
+    make, row, column
+):
+    picks, rows = _length_rows()
+    rows[row][column] = make()
+    for given in (rows, np.array(rows, dtype=object),
+                  pd.DataFrame(np.array(rows, dtype=object))):
+        message = _length_refusal(picks, given)
+        assert not re.search(r"0x[0-9A-Fa-f]{4,}", message), message
+        assert " object at " not in message
+        assert "\n" not in message
+
+
+@pytest.mark.parametrize("huge", [10**400, -(10**400)], ids=["huge", "-huge"])
+def test_a_length_too_large_for_a_float_is_refused_as_not_finite(huge):
+    """0.6.0 and earlier 0.7.0 code raised "OverflowError: int too large to
+    convert to float". A length past the largest float is refused as an
+    infinite one is, with the row."""
+    from fractions import Fraction
+
+    for value in (huge, Fraction(huge)):
+        picks, rows = _length_rows()
+        rows[6][1] = value
+        assert _length_refusal(picks, rows) == (
+            "lengths must be finite, got a number too large for a float in "
+            "row 6 counting from 0. Drop each such pair from every argument, "
+            "or give its length."
+        )
+
+
+def test_a_huge_length_does_not_hide_an_unreadable_one():
+    """A value named by its type ahead of a number too large for a float is
+    refused by its type. The number does not stop the search for it."""
+    picks, rows = _length_rows()
+    rows[2][0] = object()
+    rows[3][0] = 10**400
+    assert _length_refusal(picks, rows) == _kind_refusal(
+        "object", "in row 2 counting from 0"
+    )
+    picks, rows = _length_rows()
+    rows[2][0] = 10**400
+    rows[3][0] = object()
+    assert _length_refusal(picks, rows).startswith(
+        "lengths must be finite, got a number too large for a float in row 2 "
+    )
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 round 8, continued. numpy's variable-width strings, StringDType,
+# have kind "T" where fixed-width ones have "U". A 0-d one was still read as
+# the number it spells, and a one-element one was refused with its repr in
+# place of the string. A value whose repr is in angle brackets, such as
+# <class 'int'>, was quoted as it prints. A repr that fails raised its own
+# error from inside the refusal, and an address printed without " at " was
+# quoted.
+# --------------------------------------------------------------------------
+
+# numpy before 2.0 has no StringDType. The package supports numpy 1.22, so
+# the cells are built inside the tests, which are skipped there.
+_needs_variable_width = pytest.mark.skipif(
+    not hasattr(getattr(np, "dtypes", None), "StringDType"),
+    reason="numpy before 2.0 has no StringDType",
+)
+
+
+def _variable_width(value):
+    return np.array(value, dtype=np.dtypes.StringDType())
+
+
+_VARIABLE_WIDTH_CELLS = {
+    "0-d": lambda: _variable_width("11111"),
+    "one-element": lambda: _variable_width(["11111"]),
+    "one-element 2-D": lambda: _variable_width([["11111"]]),
+    "0-d inside an object array": lambda: _held_in_object(
+        _variable_width("11111")
+    ),
+}
+
+
+@_needs_variable_width
+@pytest.mark.parametrize("make", list(_VARIABLE_WIDTH_CELLS.values()),
+                         ids=list(_VARIABLE_WIDTH_CELLS))
+@pytest.mark.parametrize("row, column", [(3, 0), (7, 1)])
+def test_a_length_given_as_a_variable_width_numpy_string_is_refused(
+    make, row, column
+):
+    cell = make()
+    assert np.asarray(cell).dtype.kind in ("T", "O")
+    picks, rows = _length_rows()
+    rows[row][column] = cell
+    expected = _string_refusal(
+        "11111", f"in row {row}, column {column}, counting from 0"
+    )
+    assert _length_refusal(picks, rows) == expected
+    assert _length_refusal(picks, np.array(rows, dtype=object)) == expected
+    frame = pd.DataFrame(np.array(_length_rows()[1]), columns=["a", "b"])
+    frame = frame.astype(object)
+    frame.iloc[row, column] = cell
+    assert _length_refusal(picks, frame) == expected
+
+
+@_needs_variable_width
+def test_lengths_given_wholly_as_variable_width_strings_are_refused():
+    picks, rows = _length_rows()
+    text = _variable_width(_counts_as_text(rows))
+    assert text.dtype.kind == "T"
+    expected = _string_refusal(
+        str(text[0, 0]),
+        "in 40 of 40 rows, the first in row 0, columns 0 and 1, counting "
+        "from 0",
+    )
+    for given in (text, list(text), pd.DataFrame(text)):
+        assert _length_refusal(picks, given) == expected
+
+
+class _BrokenRepr:
+    """A class whose repr raises."""
+
+    def __repr__(self):
+        raise RuntimeError("no repr here")
+
+
+class _BareAddressRepr:
+    """A class whose repr prints its address with no " at " before it."""
+
+    def __repr__(self):
+        return f"<_BareAddressRepr 0x{id(self):016X}>"
+
+
+@pytest.mark.parametrize("cell, kind", [
+    (int, "type"), (math, "module"), (len, "builtin_function_or_method"),
+    (_BrokenRepr(), "_BrokenRepr"), (_BareAddressRepr(), "_BareAddressRepr"),
+], ids=["a class", "a module", "a built-in function", "a repr that fails",
+        "an address without at"])
+@pytest.mark.parametrize("row, column", [(3, 0), (7, 1)])
+def test_a_length_with_no_plain_repr_is_named_by_its_type(
+    cell, kind, row, column
+):
+    """A repr in angle brackets is Python's default for a value that has no
+    written form, and says no more than the type does."""
+    picks, rows = _length_rows()
+    rows[row][column] = cell
+    expected = _kind_refusal(kind, f"in row {row} counting from 0")
+    for given in (rows, np.array(rows, dtype=object),
+                  pd.DataFrame(np.array(rows, dtype=object))):
+        message = _length_refusal(picks, given)
+        assert message == expected
+        assert not re.search(r"0x[0-9A-Fa-f]{4,}", message)
+        assert "<" not in message

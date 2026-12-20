@@ -92,7 +92,10 @@ def fitted_limit(tau: float) -> dict:
                 credit[i, j] = np.sum(
                     weights / (1.0 + np.exp(-shift))
                 ) / math.sqrt(2.0 * math.pi)
-    r = _fit(credit[None])[0]
+    fitted, converged = _fit(credit[None])
+    if not converged[0]:
+        raise RuntimeError(f"the limit fit at tau={tau} did not converge")
+    r = fitted[0]
     return {
         (MODELS[i], MODELS[j]): r[i] - r[j]
         for i in range(m) for j in range(m) if i != j

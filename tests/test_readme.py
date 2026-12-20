@@ -10,9 +10,13 @@ of an audit report does not belong in a README. The check is that every
 fragment between the brackets appears verbatim in what the code really
 prints, with whitespace collapsed so the line wrapping is free to change.
 
-Blocks run in this process rather than a subprocess. Four subprocess starts
-plus four numpy and pandas imports cost more than the rest of this file put
+Blocks run in this process rather than a subprocess. Five subprocess starts
+plus five numpy and pandas imports cost more than the rest of this file put
 together, and the blocks are ordinary code with nothing to isolate.
+
+A block whose import fails is a failure. It used to be a skip, so a public
+name removed from the package skipped the example that shows it and the run
+stayed green.
 """
 
 import contextlib
@@ -34,7 +38,7 @@ _CUT = "[...]"
 
 # Every module the README demonstrates. If a block is added or lost, the
 # count test below fails rather than the file quietly checking nothing.
-_EXPECTED_BLOCKS = 4
+_EXPECTED_BLOCKS = 5
 
 
 def _collapse(text: str) -> str:
@@ -78,9 +82,11 @@ def test_readme_block_reproduces(code, shown):
         with contextlib.redirect_stdout(captured):
             exec(compile(code, str(README), "exec"), {"__name__": "__readme__"})
     except ImportError as exc:
-        pytest.skip(
-            f"README block needs {exc.name or 'a module'}, which is not "
-            f"installed here"
+        pytest.fail(
+            f"README block cannot import what it uses: {exc}. A block imports "
+            f"only evalaudit and its declared dependencies, so this is a name "
+            f"removed or renamed in the package or a README that needs "
+            f"updating."
         )
 
     printed = _collapse(captured.getvalue())
@@ -96,3 +102,22 @@ def test_readme_block_reproduces(code, shown):
         + "\n".join(f"  missing: {f[:200]}" for f in missing)
         + f"\n  actual: {printed[:400]}"
     )
+
+
+def test_a_block_whose_import_fails_is_a_failure():
+    """A README example that cannot import its names fails, and is never skipped.
+
+    The test used to skip a block that raised ImportError. A public name
+    removed from evalaudit then skipped the example that shows it, and the
+    run stayed green. Every block imports only evalaudit and its declared
+    dependencies, so an import that fails is a README that no longer works.
+    """
+    code = "from evalaudit import a_name_that_is_not_exported\n"
+    try:
+        test_readme_block_reproduces(code, "unused")
+    except pytest.skip.Exception as skipped:
+        pytest.fail(f"a block whose import fails was skipped: {skipped}")
+    except pytest.fail.Exception as failed:
+        assert "a_name_that_is_not_exported" in str(failed)
+    else:
+        pytest.fail("a block whose import cannot succeed ran without error")

@@ -21,12 +21,25 @@ numbers here.
 from __future__ import annotations
 
 import math
+import numbers
+from dataclasses import replace
 from typing import Optional
 
 import numpy as np
 import pandas as pd
 
-from ._types import _MIN_USABLE_SHARE, BTResult, _plural
+from ._types import (
+    _MIN_USABLE_SHARE,
+    BTResult,
+    _check_confidence,
+    _check_n_boot,
+    _check_seed,
+    _check_unique_columns,
+    _plain_label,
+    _plural,
+)
+from .agreement import _closed, _quoted, _refuse_mixed_ids
+from .compare import _paired_minimum
 
 __all__ = ["bradley_terry", "to_elo"]
 
@@ -47,13 +60,39 @@ _RESAMPLE_UNITS = ("items", "comparisons")
 
 # Newton on a concave log-likelihood from a sensible start converges in a few
 # steps. The cap is here so a resample that comes close to leaving a model
-# unbeaten cannot spin.
+# unbeaten cannot spin. A fit that reaches the cap is reported as not
+# converged and is never read as a rating.
 _MAX_NEWTON = 100
-_NEWTON_TOL = 1e-11
 
-# Ceiling on the working array the bootstrap allocates, in floats. Resamples
-# run in blocks sized to fit under it. A block is not a resample. Every
-# resample inside a block is still fitted in the same pass as the others.
+# The stopping rule, on the largest Newton step, in log-odds. Near the
+# maximum Newton converges quadratically, so after a step under 1e-9 the
+# iterate is far closer than that to the maximum. 1e-9 in log-odds moves a win
+# probability by under 3e-10 and an Elo rating by under 2e-7 points. The size
+# of the gradient is not used. On a board with counts in the millions rounding
+# alone keeps it above any small fixed number, and on a lopsided board it can
+# be tiny a long way from the maximum. A chain of 1e12-to-one sweeps settles
+# at log(1e12) between neighbours. A chain of 1e60-to-one sweeps is still
+# climbing at the cap and is reported as not converged.
+#
+# Two ratings whose gap is at or under this are the same as far as the fit can
+# tell, so ``_pairs`` reads such a gap as zero.
+_NEWTON_STEP_TOL = 1e-9
+
+# The largest change in the gap between two models that met for which a full
+# Newton step is sure not to lower the likelihood. See ``_damping``.
+_FULL_STEP = 1.79
+
+# Ceiling on each working array the bootstrap allocates, in floats. Resamples
+# run in blocks sized to fit under it. One resample costs a weight for every
+# comparison and a cell for every ordered pair of models, whichever is more,
+# and a block holds as many resamples as fit. A block holds several arrays of
+# that size at once, so the peak is a small multiple of the budget. Measured
+# with tracemalloc on 40,000 comparisons it was 259 MB at 200 resamples and
+# again at 800, where 0.6.0 grew with the resample count. A block is not a
+# resample. Every
+# resample inside a block is still fitted in the same pass as the others, and
+# the blocks are drawn one after another from one generator, so the block
+# size does not change which resamples are drawn.
 _BLOCK_BUDGET = 4_000_000
 
 
@@ -73,10 +112,21 @@ def bradley_terry(
     comparisons
         A frame with ``item_id``, ``model_a``, ``model_b`` and ``winner``.
         One row per judgement. ``winner`` names one of the two models, or is
-        the string ``"tie"``, or is left empty to mean the same thing.
-        ``item_id`` labels the prompt the pair was judged on. The fit does
-        not read it. The bootstrap does, since comparisons made on the same
-        prompt are resampled together. See ``resample``.
+        the string ``"tie"`` in any case. A missing winner is read as a tie,
+        since that is how a spreadsheet records one. ``n_missing_winners``
+        on the result counts those rows and the summary says how many there
+        were. If a blank means the judgement was never made, drop the row
+        before fitting, because a tie under ``ties="split"`` gives each
+        model half a win.
+
+        ``item_id`` is the sampling cluster, normally the prompt. The fit
+        does not read it. The item bootstrap does, and every comparison on
+        one item is resampled together. See ``resample``. There is no
+        comparison id. Each row is one judgement, so two identical rows
+        count as two judgements and nothing is deduplicated. Item ids that
+        mix text with other types are refused, since 7 and "7" would count
+        as two items. Model names must be present on every row and must all
+        be text or all be numbers.
     ties
         ``"split"`` gives half a win to each side. ``"drop"`` discards the
         tied comparisons. The choice is not cosmetic. Splitting pulls every
@@ -95,14 +145,17 @@ def bradley_terry(
         the interval on every gap and so the separable pairs are all
         unchanged by it.
     n_boot
-        Bootstrap resamples for the intervals. Items are resampled with
-        replacement and the model is refitted on each draw. Zero skips the
-        intervals, and then no pair can be called separable, which is the
-        finding this function exists to produce.
+        Bootstrap resamples for the intervals, a whole number. Items are
+        resampled with replacement and the model is refitted on each draw.
+        Zero skips the intervals, and then no pair can be called separable,
+        which is the finding this function exists to produce.
     confidence
         Nominal coverage of the percentile intervals, default 0.95.
     seed
-        Seeds the bootstrap. Set it in anything you publish.
+        Seeds the bootstrap. Set it in anything you publish. It takes
+        None, a non-negative whole number, or a numpy SeedSequence or
+        Generator. Anything else is refused, whether or not a bootstrap
+        runs.
     resample
         What one bootstrap draw picks up. ``"items"``, the default, draws
         item ids with replacement and takes every comparison made on each
@@ -121,7 +174,12 @@ def bradley_terry(
         result from an earlier version.
 
         The item bootstrap needs an item id on every row and at least two
-        items, and refuses otherwise.
+        items, and refuses otherwise. Either bootstrap also needs enough
+        items, or comparisons, that carry a decisive result. With fewer the
+        ratings come back without intervals. See Notes. Items are numbered
+        in the order they first appear, so reordering rows in a way that
+        changes that order changes which items a seed draws. The point fit
+        does not move, and the intervals move by Monte Carlo error only.
 
     Returns
     -------
@@ -140,6 +198,10 @@ def bradley_terry(
     A pair that does not separate is one the data has not established an
     order for. That is a statement about how much was measured, and it does
     not say the two models are level.
+
+    Each gap interval is pointwise. It is built to cover its own pair at the
+    stated confidence, with no adjustment for the number of pairs, so the
+    chance that every pair's interval covers at once is no higher than that.
 
     Changed in 0.3.0. Earlier versions called a pair separable when the two
     rating intervals did not overlap. Two rating intervals can overlap while
@@ -175,10 +237,60 @@ def bradley_terry(
     and it is not an estimate of the spread. ``analysis/mt-bench.md``
     reports its square, 2.48, as a design effect.
 
+    The number of items is the sample size behind the intervals, however
+    many judgements each item holds, and ``summary()`` gives it. An interval
+    needs at least 5 items that carry a decisive result at 90%, 6 at 95% and
+    8 at 99%. That is where a sign test can first reject when one model takes
+    every item, and it is the rule ``compare_paired`` has for items that
+    differ. An item carries one when some model won more of its comparisons
+    there than it lost. Ties alone do not count, and neither do results that
+    cancel for every model. With fewer such items the ratings come back with
+    NaN bounds, no pair is separable and the summary gives the counts. With
+    ``resample="comparisons"`` the same rule counts comparisons.
+
+    The minimum is necessary and it is not enough. Just above it the
+    intervals still run narrow. ``examples/pairwise_few_items_study.py`` ran
+    1,000 boards a row with four equally strong models and every pair judged
+    on every item, once or five times. Every separable pair there is false,
+    and a 95% interval should separate 5% of pairs. The share it did
+    separate, and the share of boards with a false separation among their
+    six pairs, were these.
+
+        items        one judgement          five judgements
+                     per pair   per board   per pair   per board
+        6 items      10.5%      40.2%       13.0%      44.5%
+        8 items       8.4%      32.6%       10.3%      37.6%
+        12 items      7.8%      30.6%        8.4%      32.9%
+        20 items      6.2%      24.2%        7.5%      28.9%
+        40 items      6.0%      24.0%        5.9%      24.5%
+
+    The standard errors in the table are at most 0.6 points. The per board
+    share stays near a quarter on large boards, because each of the six
+    pairs keeps its own 5% chance. With five judgements on 2, 3 and 5 items,
+    which the minimum refuses, the per pair share would have been 38.4%,
+    15.9% and 14.5%.
+
+    The minimum counts items over the whole board. A model judged on a few
+    items of a large board passes it, and its own gaps rest on those few.
+    In the study a fourth model judged against one of three others on 6, 12
+    or 40 items of its own, with 40% ties, was falsely separated on 3.7%,
+    5.7% and 4.7% of its pairs. That design kept the rate near 5%, and the
+    study does not show that every design does.
+
+    A gap of at most 1e-9 log-odds is zero. The fit stops within that of the
+    maximum, so it cannot tell a smaller gap from a tie. On a board where
+    every pair meets equally often, many resamples tie two models exactly.
+
     A resample can be undefined the same two ways the full data can, by
     splitting the models into groups or by leaving one unbeaten. Those
     resamples are dropped, and if too many of them are the interval is
-    refused rather than taken from the survivors.
+    refused rather than taken from the survivors. A resample whose fit does
+    not converge, or whose Newton step cannot be solved, is dropped and
+    counted the same way, and ``n_boot_unconverged`` says how many there
+    were. The fit shortens a step that would move a gap by a lot, so a
+    lopsided board climbs to its maximum without overshooting. If the fit on
+    the full data still does not converge there are no ratings, and
+    ``converged`` is False.
     """
     if ties == _TIE_HOOK:
         raise NotImplementedError(
@@ -192,10 +304,9 @@ def bradley_terry(
         raise ValueError(
             f"ties must be one of {sorted(_TIE_POLICIES)}, got {ties!r}"
         )
-    if not 0 < confidence < 1:
-        raise ValueError(f"confidence must be in (0, 1), got {confidence}")
-    if n_boot < 0:
-        raise ValueError(f"n_boot must not be negative, got {n_boot}")
+    confidence = _check_confidence(confidence)
+    n_boot = _check_n_boot(n_boot, allow_zero=True)
+    _check_seed(seed)
     if resample not in _RESAMPLE_UNITS:
         raise ValueError(
             f"resample must be one of {sorted(_RESAMPLE_UNITS)}, got "
@@ -223,9 +334,13 @@ def bradley_terry(
 
     groups = _components(counts > 0, models)
     connected = len(groups) == 1
-    undefeated, winless = ((), ())
+    undefeated_groups, winless_groups = ((), ())
     if connected:
-        undefeated, winless = _separated_sets(credit > 0, models)
+        undefeated_groups, winless_groups = _separated_sets(
+            credit > 0, models
+        )
+    undefeated = _members(undefeated_groups, models)
+    winless = _members(winless_groups, models)
 
     totals = counts.sum(axis=1)
     shared = dict(
@@ -245,20 +360,37 @@ def bradley_terry(
         confidence=confidence,
         n_boot=n_boot,
         resample=resample,
+        n_missing_winners=int(data["winner"].astype("object").isna().sum()),
+        undefeated_groups=undefeated_groups,
+        winless_groups=winless_groups,
     )
 
     if not connected or undefeated:
         return _refused(models, totals, shared)
 
-    centred = _fit(credit[None])[0]
+    fitted, converged = _fit(credit[None])
+    if not converged[0]:
+        shared["converged"] = False
+        return _refused(models, totals, shared)
+    centred = fitted[0]
     rating = centred - centred[ref]
 
     draws = None
+    n_unconverged = 0
     if n_boot:
         clusters, n_clusters = _clusters(used, resample)
-        draws = _bootstrap(rows, clusters, n_clusters, n_boot, seed)
+        n_decisive = rows.decisive_clusters(clusters, n_clusters)
+        needed = _paired_minimum(confidence)
+        shared["n_resampled"] = n_clusters
+        shared["n_decisive"] = n_decisive
+        shared["n_decisive_needed"] = needed
+        if n_decisive >= needed:
+            draws, n_unconverged = _bootstrap(
+                rows, clusters, n_clusters, n_boot, seed
+            )
     usable = 0 if draws is None else len(draws)
     shared["n_boot_usable"] = usable
+    shared["n_boot_unconverged"] = n_unconverged
     if usable < _MIN_USABLE_SHARE * n_boot or usable < 2:
         draws = None
 
@@ -303,6 +435,10 @@ def to_elo(
 
     ``base`` lands on the reference model. It is a display choice with no
     content, the same way the reference is.
+
+    Every other field of the result is carried across unchanged, and the
+    frames on the new result are copies, so editing one leaves the other
+    alone.
     """
     if not isinstance(bt_result, BTResult):
         raise ValueError("to_elo takes a BTResult from bradley_terry")
@@ -311,8 +447,17 @@ def to_elo(
             "this result is already on the Elo scale. Convert the "
             "Bradley-Terry result instead of converting twice."
         )
-    if scale <= 0:
-        raise ValueError(f"scale must be positive, got {scale}")
+    if not _is_real(scale) or not math.isfinite(scale) or scale <= 0:
+        raise ValueError(
+            f"scale must be a finite positive number, got {scale!r}. Pass "
+            f"the Elo gap that makes a ten to one favourite, 400 by "
+            f"convention."
+        )
+    if not _is_real(base) or not math.isfinite(base):
+        raise ValueError(
+            f"base must be a finite number, got {base!r}. Pass the rating "
+            f"the reference model should read, 1500 by convention."
+        )
 
     factor = scale / math.log(10.0)
 
@@ -328,28 +473,14 @@ def to_elo(
         for column in ("difference", "ci_low", "ci_high"):
             table[column] = table[column] * factor
 
-    return BTResult(
+    # replace() carries every field not named here, so a field added to
+    # BTResult later cannot fall back to its default on the Elo result.
+    return replace(
+        bt_result,
         ratings=ratings,
         win_matrix=bt_result.win_matrix.copy(),
         separable_pairs=separable,
         pairs=every,
-        resample=bt_result.resample,
-        reference=bt_result.reference,
-        ties=bt_result.ties,
-        n_models=bt_result.n_models,
-        n_comparisons=bt_result.n_comparisons,
-        n_ties=bt_result.n_ties,
-        n_dropped=bt_result.n_dropped,
-        n_items=bt_result.n_items,
-        n_missing_item_ids=bt_result.n_missing_item_ids,
-        n_pairs=bt_result.n_pairs,
-        connected=bt_result.connected,
-        comparable_groups=bt_result.comparable_groups,
-        undefeated=bt_result.undefeated,
-        winless=bt_result.winless,
-        confidence=bt_result.confidence,
-        n_boot=bt_result.n_boot,
-        n_boot_usable=bt_result.n_boot_usable,
         elo_scale=float(scale),
         elo_base=float(base),
     )
@@ -358,6 +489,21 @@ def to_elo(
 # --------------------------------------------------------------------------
 # Input handling
 # --------------------------------------------------------------------------
+
+def _is_real(x) -> bool:
+    """A real number that is not a bool."""
+    return isinstance(x, numbers.Real) and not isinstance(x, (bool, np.bool_))
+
+
+def _name_kind(name) -> str:
+    """What sort of value a model name is, for the mixed-type check."""
+    if isinstance(name, (bool, np.bool_)):
+        return "boolean"
+    if isinstance(name, str):
+        return "text"
+    if isinstance(name, numbers.Number):
+        return "number"
+    return type(name).__name__
 
 def _is_tie(winner: pd.Series) -> pd.Series:
     """True where the row records a tie.
@@ -369,6 +515,31 @@ def _is_tie(winner: pd.Series) -> pd.Series:
     missing = text.isna()
     words = text.where(~missing, "").astype(str).str.strip().str.lower()
     return missing | (words == _TIE)
+
+
+def _plain_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    """A copy with categorical and nullable columns read as plain values.
+
+    A categorical column refuses to be compared with one whose categories
+    differ, and a nullable column, such as the ones convert_dtypes makes,
+    turns a missing winner into pd.NA, which has no truth value. As object
+    columns with None for a missing value, both read the way a plain frame
+    does. Other columns, the default string columns of pandas 3 among them,
+    are copied as they are.
+    """
+    data = frame.copy()
+    for column in data.columns:
+        if _needs_plain(data[column].dtype):
+            values = data[column].astype(object)
+            data[column] = values.where(values.notna(), None)
+    return data
+
+
+def _needs_plain(dtype) -> bool:
+    return isinstance(dtype, pd.CategoricalDtype) or (
+        not isinstance(dtype, np.dtype)
+        and getattr(dtype, "na_value", None) is pd.NA
+    )
 
 
 def _clean(comparisons: pd.DataFrame) -> pd.DataFrame:
@@ -383,18 +554,50 @@ def _clean(comparisons: pd.DataFrame) -> pd.DataFrame:
             f"Expected {', '.join(_COLUMNS)}, where winner names one of the "
             f"two models or is {_TIE!r}."
         )
+    _check_unique_columns(comparisons, _COLUMNS, "comparisons")
 
-    data = comparisons.loc[:, list(_COLUMNS)].copy()
+    data = _plain_columns(comparisons.loc[:, list(_COLUMNS)])
     if data.empty:
         raise ValueError("comparisons must not be empty")
 
+    for column in ("model_a", "model_b"):
+        blank = data[column].astype("object").isna()
+        if blank.any():
+            first = _first_row(data, blank)
+            n_blank = int(blank.sum())
+            which = "the one" if n_blank == 1 else "the first"
+            raise ValueError(
+                f"{column} must name a model on every row, got a missing "
+                f"value on {n_blank} of {len(data)} "
+                f"{_plural('row', len(data))}, {which} on item "
+                f"{first['item_id']!r}. Fill in the model names or drop "
+                f"those rows before fitting."
+            )
+
+    kinds = {}
+    for name in pd.concat([data["model_a"], data["model_b"]]):
+        kinds.setdefault(_name_kind(name), _plain_label(name))
+    if len(kinds) > 1:
+        shown = " and ".join(
+            f"{kind} such as {name!r}" for kind, name in kinds.items()
+        )
+        raise ValueError(
+            f"model names must all be text or all be numbers, got {shown}. "
+            f"Convert both model columns and the winner column to one type, "
+            f"for example with .astype(str)."
+        )
+
+    ids = data["item_id"]
+    _refuse_mixed_ids(ids[ids.notna()].to_numpy(), "item_id")
+
     same = data["model_a"] == data["model_b"]
     if same.any():
-        first = data[same].iloc[0]
+        first = _first_row(data, same)
         raise ValueError(
             f"comparisons pits a model against itself on item "
-            f"{first['item_id']!r}, where both sides are "
-            f"{first['model_a']!r}. There is no rating to learn from that."
+            f"{_quoted(first['item_id'])}, where both sides are "
+            f"{_closed(_quoted(first['model_a']))} There is no rating to "
+            f"learn from that."
         )
 
     models = set(data["model_a"]) | set(data["model_b"])
@@ -403,8 +606,8 @@ def _clean(comparisons: pd.DataFrame) -> pd.DataFrame:
     )
     if reserved:
         raise ValueError(
-            f"a model is called {reserved[0]!r}, and {_TIE!r} is how this "
-            f"reads a tie in the winner column. Rename the model."
+            f"a model is called {_plain_label(reserved[0])!r}, and {_TIE!r} "
+            f"is how this reads a tie in the winner column. Rename the model."
         )
 
     tie = _is_tie(data["winner"])
@@ -413,14 +616,33 @@ def _clean(comparisons: pd.DataFrame) -> pd.DataFrame:
     )
     bad = ~tie & ~on_offer
     if bad.any():
-        first = data[bad].iloc[0]
+        # judge.py imports this module, so its quoting is fetched here.
+        from .judge import _quoted_apart
+
+        first = _first_row(data, bad)
+        # A column of whole answers passed as names would put each answer
+        # into the message, so each value is cut short. A winner that is a
+        # near copy of a model's name is shown where the two differ.
+        winner, model_a, model_b = _quoted_apart(
+            [first["winner"], first["model_a"], first["model_b"]]
+        )
         raise ValueError(
             f"comparisons has a winner that was not on offer: item "
-            f"{first['item_id']!r} names {first['winner']!r}, which is "
-            f"neither {first['model_a']!r} nor {first['model_b']!r}. Use "
-            f"{_TIE!r} or leave it empty to record a tie."
+            f"{_quoted(first['item_id'])} names {winner}, which is neither "
+            f"{model_a} nor {_closed(model_b)} Use {_TIE!r} or leave it "
+            f"empty to record a tie."
         )
     return data
+
+
+def _first_row(data: pd.DataFrame, where) -> dict:
+    """The first row where ``where`` holds, as plain values for a message.
+
+    A row read out of a frame holds numpy scalars, whose reprs print as
+    np.int64(0) and np.str_('B').
+    """
+    row = data[where].iloc[0]
+    return {column: _plain_label(row[column]) for column in data.columns}
 
 
 def _apply_tie_policy(data: pd.DataFrame, ties: str) -> pd.DataFrame:
@@ -480,6 +702,25 @@ class _Rows:
         """The full-data credits, as a (models, models) array."""
         return self.credits(np.ones((1, len(self))))[0]
 
+    def decisive_clusters(self, clusters: np.ndarray, n_clusters: int) -> int:
+        """How many clusters carry a decisive result.
+
+        One does when some model won more of its comparisons in it than it
+        lost. With only ties, or with results that cancel for every model,
+        each model's credit in the cluster is what level models would share.
+        The fit then learns nothing from it about which is stronger.
+        """
+        m = self.n_models
+        ahead = self.credit_a - self.credit_b
+        net = np.bincount(
+            clusters * m + self.a, weights=ahead, minlength=n_clusters * m
+        )
+        net -= np.bincount(
+            clusters * m + self.b, weights=ahead, minlength=n_clusters * m
+        )
+        # Credits are halves and wholes, so a net of zero is exactly zero.
+        return int((net.reshape(n_clusters, m) != 0).any(axis=1).sum())
+
     def credits(self, weights: np.ndarray) -> np.ndarray:
         """Credits for a block of resamples, in one pass.
 
@@ -487,8 +728,9 @@ class _Rows:
         each resample. Holding the shape at one column per row is what lets a
         cluster resample, which takes a different number of rows every time,
         go through the same pass as a row resample. Every resample in the
-        block is tallied by a single bincount over a flattened index, so the
-        cost of a block does not depend on how many resamples are in it.
+        block is tallied by two bincounts over a flattened index, one for
+        each direction of credit, so the number of numpy calls does not
+        depend on how many resamples are in the block.
         """
         blocks, _ = weights.shape
         m = self.n_models
@@ -525,7 +767,7 @@ def _clusters(used: pd.DataFrame, resample: str):
     ids = used["item_id"]
     missing = ids.isna()
     if missing.any():
-        first = used[missing].iloc[0]
+        first = _first_row(used, missing)
         n_missing = int(missing.sum())
         which = "the one" if n_missing == 1 else "the first"
         raise ValueError(
@@ -541,7 +783,8 @@ def _clusters(used: pd.DataFrame, resample: str):
     codes, uniques = pd.factorize(ids, sort=False)
     if len(uniques) < 2:
         raise ValueError(
-            f"every comparison was made on one item, {uniques[0]!r}. The "
+            f"every comparison was made on one item, "
+            f"{_plain_label(uniques[0])!r}. The "
             f"bootstrap resamples whole items, so it would draw that item "
             f"every time and return intervals of width zero, which would "
             f"claim the ratings are known exactly. Pass "
@@ -556,49 +799,130 @@ def _clusters(used: pd.DataFrame, resample: str):
 # The fit
 # --------------------------------------------------------------------------
 
-def _fit(credit: np.ndarray) -> np.ndarray:
+def _fit(credit: np.ndarray):
     """Maximum likelihood ratings for a stack of credit matrices.
+
+    Returns ``(ratings, converged)``. ``ratings`` is (blocks, models) on the
+    mean-centred scale and ``converged`` is one bool per matrix. A matrix
+    with ``converged`` False did not reach the maximum, and its ratings are
+    wherever the solver stopped. Callers must not report them.
 
     Newton's method on the mean-centred parameterisation. The likelihood is
     concave and flat along the direction that adds a constant to every
     rating, so the Hessian is singular by exactly that one direction. Adding
-    1/m to every entry fills it in without touching the rest.
+    1/m to every entry fills it in without touching the rest. A long step is
+    shortened by ``_damping``, so no step lowers the likelihood. A full step
+    can overshoot on a lopsided board, far enough that every weight rounds to
+    zero and the next system has no solution.
+
+    The gradient is built from losses times the chance of a win, less wins
+    times the chance of a loss. Both chances come straight from the sigmoid,
+    so a pair at odds of a million to one keeps its full precision.
+    Subtracting the wins from the expected wins would lose it.
+
+    Each matrix stops on its own. It is done when its Newton step falls under
+    ``_NEWTON_STEP_TOL`` in every rating. A matrix that is done is left where
+    it is, so it gets the same ratings whatever else shares its block. A
+    matrix still moving after ``_MAX_NEWTON`` steps, or whose Newton step
+    cannot be solved for, comes back with ``converged`` False and leaves the
+    others alone.
 
     The two centring lines are defensive and nothing turns on them. The
-    gradient already sums to zero at every point, because a pair is counted
-    once in each direction and the two probabilities add to one, so the
-    projection and the recentring only stop rounding error accumulating
-    across steps. Deleting either one changes no answer this package
-    produces, which is to say no test can tell the difference and none
-    should try.
+    gradient already sums to zero at every point, because what a pair adds
+    to one model it takes from the other, so the projection and the
+    recentring only stop rounding error accumulating across steps. Deleting
+    either one changes no answer this package produces, which is to say no
+    test can tell the difference and none should try.
 
     The loop is over Newton steps, not over resamples. Every resample in
-    ``credit`` takes each step at the same time.
+    ``credit`` that is still moving takes each step at the same time.
     """
     blocks, m, _ = credit.shape
-    n = credit + np.transpose(credit, (0, 2, 1))
-    earned = credit.sum(axis=2)
+    lost = np.transpose(credit, (0, 2, 1))
+    n = credit + lost
     r = np.zeros((blocks, m))
+    converged = np.zeros(blocks, dtype=bool)
+    live = np.arange(blocks)
 
-    for _ in range(_MAX_NEWTON):
-        p = _sigmoid(r[:, :, None] - r[:, None, :])
-        _fill_diagonal(p, 0.0)
+    for step in range(_MAX_NEWTON + 1):
+        here = r[live]
+        win = _sigmoid(here[:, :, None] - here[:, None, :])
+        loss = np.transpose(win, (0, 2, 1))
 
-        gradient = (n * p).sum(axis=2) - earned
+        gradient = (lost[live] * win - credit[live] * loss).sum(axis=2)
         gradient -= gradient.mean(axis=1, keepdims=True)
-        if np.max(np.abs(gradient)) < _NEWTON_TOL:
-            break
 
-        weight = n * p * (1.0 - p)
-        _fill_diagonal(weight, 0.0)
-        hessian = -weight
-        _fill_diagonal(hessian, weight.sum(axis=2))
+        hessian = -(n[live] * win * loss)
+        _fill_diagonal(hessian, 0.0)
+        _fill_diagonal(hessian, -hessian.sum(axis=2))
         hessian += 1.0 / m
 
-        r -= np.linalg.solve(hessian, gradient[:, :, None])[:, :, 0]
-        r -= r.mean(axis=1, keepdims=True)
+        move = _newton_steps(hessian, gradient)
+        solved = np.isfinite(move).all(axis=1)
+        live, move = live[solved], move[solved]
+        settled = np.max(np.abs(move), axis=1) < _NEWTON_STEP_TOL
+        if step == _MAX_NEWTON:
+            # the last pass only asks whether the steps taken were enough
+            converged[live[settled]] = True
+            break
 
-    return r
+        moved = r[live] - move * _damping(move, n, live)[:, None]
+        moved -= moved.mean(axis=1, keepdims=True)
+        r[live] = moved
+
+        converged[live[settled]] = True
+        live = live[~settled]
+        if not live.size:
+            break
+
+    return r, converged
+
+
+def _newton_steps(hessian: np.ndarray, gradient: np.ndarray) -> np.ndarray:
+    """The Newton step of every matrix in a stack, NaN where there is none.
+
+    numpy refuses the whole stack when one matrix in it is singular, so the
+    singular ones are found and the others are solved without them.
+    """
+    try:
+        return np.linalg.solve(hessian, gradient[:, :, None])[:, :, 0]
+    except np.linalg.LinAlgError:
+        sign, _ = np.linalg.slogdet(hessian)
+        good = sign != 0
+        step = np.full(gradient.shape, np.nan)
+        step[good] = np.linalg.solve(
+            hessian[good], gradient[good][:, :, None]
+        )[:, :, 0]
+        return step
+
+
+def _damping(move: np.ndarray, n: np.ndarray, live: np.ndarray) -> np.ndarray:
+    """The share of each Newton step to take, so that none goes downhill.
+
+    Let D be the largest change a full step makes to the gap between two
+    models that met. Along the step the curvature of the log-likelihood
+    changes by at most a factor of exp(D t) at a share t, since the weight
+    p(1 - p) changes by at most exp(x) when its gap moves by x. With that
+    bound the share log(1 + D) / D is the best guaranteed one, and it always
+    raises the likelihood. A full step does too while
+    (exp(D) - D - 1) / D^2 is at most 1, which holds up to D = 1.79.
+    ``n`` holds the games of every matrix in the block and ``live`` says
+    which ones ``move`` is for.
+    """
+    share = np.ones(len(move))
+    # No gap changes by more than the spread of the step, so most blocks stop
+    # here.
+    far = np.flatnonzero(move.max(axis=1) - move.min(axis=1) > _FULL_STEP)
+    if not far.size:
+        return share
+    change = np.abs(move[far][:, :, None] - move[far][:, None, :])
+    largest = np.where(n[live[far]] > 0, change, 0.0).max(axis=(1, 2))
+    share[far] = np.where(
+        largest > _FULL_STEP,
+        np.log1p(largest) / np.maximum(largest, _FULL_STEP),
+        1.0,
+    )
+    return share
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -619,11 +943,23 @@ def _reachable(adjacency: np.ndarray) -> np.ndarray:
 
     Repeated squaring, so the number of passes is the log of the model count
     rather than the model count. Every matrix in the stack closes at once.
+
+    Why the product is taken in float64. Entry (i, j) of the product counts
+    the models k with i reaching k and k reaching j, so it is a whole number
+    from 0 to m. Every partial sum along the way is also a whole number no
+    larger than m. float64 holds every whole number below 2**53 exactly, so
+    the count is exact, and nonzero exactly when a path exists, for any m
+    below 2**53. An m by m array that large cannot be allocated. Up to 0.6.0
+    the product was taken in uint8, which counts modulo 256. A count of
+    exactly 256 or 512 read as zero, and from 258 models up a connected
+    graph could be called disconnected. The float64 product also runs on
+    BLAS, which uint8 does not.
     """
     m = adjacency.shape[-1]
     reach = adjacency | np.eye(m, dtype=bool)
     for _ in range(max(1, int(np.ceil(np.log2(max(m, 2)))))):
-        reach = reach | (reach.astype(np.uint8) @ reach.astype(np.uint8) > 0)
+        paths = reach.astype(np.float64)
+        reach = reach | (paths @ paths > 0)
     return reach
 
 
@@ -645,7 +981,7 @@ def _components(played: np.ndarray, models) -> tuple:
 
 
 def _separated_sets(beat: np.ndarray, models):
-    """A set that never lost outside itself, and one that never won.
+    """Every group that never lost outside itself, and every one that never won.
 
     By Ford's condition, the maximum exists and is unique when every model
     is reachable from every other through a chain of wins. When it is not, some
@@ -653,30 +989,54 @@ def _separated_sets(beat: np.ndarray, models):
     off to infinity. Both ends are returned because they read as different
     findings. One model that never lost and one that never won are the two
     shapes this takes in practice, and they call for different sentences.
+
+    Returns two tuples of groups, each group a tuple of model names in model
+    order. A group is a set of models that all reach each other through
+    wins. Several groups can be unbeaten at once, for instance two models
+    that each swept the field and never met, and all of them are returned.
     """
     reach = _reachable(beat[None])[0]
     strong = reach & reach.T
     if strong.all():
         return (), ()
 
-    def pick(mask_out):
-        """The first group with no arrow coming in, or going out."""
-        for i in range(len(models)):
-            group = np.flatnonzero(strong[i])
-            outside = np.setdiff1d(np.arange(len(models)), group)
-            if not mask_out[np.ix_(outside, group)].any():
-                return tuple(models[j] for j in group)
-        return ()
+    everyone = np.arange(len(models))
+    groups, seen = [], set()
+    for i in everyone:
+        if i in seen:
+            continue
+        group = np.flatnonzero(strong[i])
+        seen.update(group.tolist())
+        groups.append(group)
 
-    return pick(beat), pick(beat.T)
+    def closed(arrows):
+        """The groups with no arrow coming in from outside."""
+        out = []
+        for group in groups:
+            outside = np.setdiff1d(everyone, group)
+            if not arrows[np.ix_(outside, group)].any():
+                out.append(tuple(models[j] for j in group))
+        return tuple(out)
+
+    return closed(beat), closed(beat.T)
+
+
+def _members(groups, models) -> tuple:
+    """Every model in any of ``groups``, in model order."""
+    inside = {name for group in groups for name in group}
+    return tuple(name for name in models if name in inside)
 
 
 # --------------------------------------------------------------------------
 # The bootstrap
 # --------------------------------------------------------------------------
 
-def _bootstrap(rows, clusters, n_clusters, n_boot, seed) -> np.ndarray:
+def _bootstrap(rows, clusters, n_clusters, n_boot, seed):
     """Refitted ratings on every usable resample, one row per resample.
+
+    Returns ``(draws, n_unconverged)``. A resample is usable when it has a
+    maximum and the fit reached it. Resamples whose fit did not converge are
+    dropped and counted, the same as resamples with no maximum at all.
 
     Each resample draws ``n_clusters`` cluster numbers with replacement and
     weights every row by how many times its cluster came up. That is the
@@ -691,9 +1051,11 @@ def _bootstrap(rows, clusters, n_clusters, n_boot, seed) -> np.ndarray:
     """
     rng = np.random.default_rng(seed)
     n_models = rows.n_models
-    block = max(1, int(_BLOCK_BUDGET // max(n_models * n_models, 1)))
+    per_resample = max(len(rows), n_clusters, n_models * n_models, 1)
+    block = max(1, int(_BLOCK_BUDGET // per_resample))
 
     kept = []
+    unconverged = 0
     drawn = 0
     while drawn < n_boot:
         size = min(block, n_boot - drawn)
@@ -706,12 +1068,14 @@ def _bootstrap(rows, clusters, n_clusters, n_boot, seed) -> np.ndarray:
 
         usable = _usable(credit)
         if usable.any():
-            kept.append(_fit(credit[usable]))
+            fitted, converged = _fit(credit[usable])
+            kept.append(fitted[converged])
+            unconverged += int((~converged).sum())
         drawn += size
 
     if not kept:
-        return np.empty((0, n_models))
-    return np.concatenate(kept, axis=0)
+        return np.empty((0, n_models)), unconverged
+    return np.concatenate(kept, axis=0), unconverged
 
 
 def _rating_intervals(draws, ref_centred, confidence):
@@ -777,13 +1141,14 @@ def _pairs(rating, draws, counts, models, confidence) -> pd.DataFrame:
     count the error the ratings share twice.
 
     A pair is separable when the interval excludes zero. Without an interval
-    no pair is.
+    no pair is. A gap the fit cannot tell from zero is zero, on the data and
+    on each resample, before any percentile is taken. See ``_zero_rounding``.
     """
     i, j = np.triu_indices(len(models), 1)
     ahead = rating[i] > rating[j]
     top = np.where(ahead, i, j)
     bottom = np.where(ahead, j, i)
-    gap = rating[top] - rating[bottom]
+    gap = _zero_rounding(rating[top] - rating[bottom])
 
     if draws is None:
         low = np.full(len(top), np.nan)
@@ -791,9 +1156,12 @@ def _pairs(rating, draws, counts, models, confidence) -> pd.DataFrame:
         separable = np.zeros(len(top), dtype=bool)
     else:
         tail = (1 - confidence) / 2
-        spread = draws[:, top] - draws[:, bottom]
-        low = np.percentile(spread, 100 * tail, axis=0)
-        high = np.percentile(spread, 100 * (1 - tail), axis=0)
+        spread = _zero_rounding(draws[:, top] - draws[:, bottom])
+        # Again on the bounds. 100 * tail is a few 1e-15 off its decimal, so a
+        # bound that lands on a tied resample picks up that share of the next
+        # gap along.
+        low = _zero_rounding(np.percentile(spread, 100 * tail, axis=0))
+        high = _zero_rounding(np.percentile(spread, 100 * (1 - tail), axis=0))
         separable = (low > 0) | (high < 0)
 
     table = pd.DataFrame({
@@ -810,6 +1178,18 @@ def _pairs(rating, draws, counts, models, confidence) -> pd.DataFrame:
         table.sort_values("difference", ascending=False, kind="mergesort")
         .reset_index(drop=True)
     )
+
+
+def _zero_rounding(gap: np.ndarray) -> np.ndarray:
+    """Gaps with the ones at or under the fit's own tolerance set to zero.
+
+    The fit stops within ``_NEWTON_STEP_TOL`` of the maximum, so it cannot
+    tell a smaller gap from a tie. On a board where every pair meets equally
+    often many resamples tie two models exactly, and the solver returns the
+    tie as a few 1e-17 either side of zero. Read as it stands, a bound of
+    5.6e-17 would exclude zero.
+    """
+    return np.where(np.abs(gap) <= _NEWTON_STEP_TOL, 0.0, gap)
 
 
 def _separable(pairs: pd.DataFrame) -> pd.DataFrame:

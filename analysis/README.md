@@ -22,6 +22,13 @@ The scripts need evalaudit 0.4.0 installed from PyPI. Each one checks the
 version and exits if evalaudit is imported from this repository's working
 tree.
 
+The write-up's figures come from those 0.4.0 runs, and from 0.2.1 for
+`q1_check_v021.py`. Later releases fixed and reworded parts of the package,
+so the same analysis run on a later version can print some figures
+differently. The write-up keeps the figures as they were printed. They are
+about the MT-Bench votes, its human judges and its GPT-4 judge, and
+nothing else.
+
 `q1_check_v021.py` needs a second environment with evalaudit 0.2.1 from PyPI.
 
 Reference packages: `krippendorff` for alpha, `choix` for Bradley-Terry, and

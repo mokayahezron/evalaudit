@@ -386,6 +386,13 @@ def tiny_cycle():
     return frame([("a", "b", "a"), ("b", "c", "b"), ("c", "a", "c")])
 
 
+def double_cycle():
+    """The same ring with two comparisons an edge. Six items, enough for the
+    item bootstrap to run, and still few enough that about a quarter of the
+    resamples lose an edge."""
+    return frame([("a", "b", "a"), ("b", "c", "b"), ("c", "a", "c")] * 2)
+
+
 # --------------------------------------------------------------------------
 # The references check out against each other
 # --------------------------------------------------------------------------
@@ -1590,23 +1597,25 @@ def test_n_boot_zero_means_no_interval():
 
 def test_an_interval_never_asked_for_reads_differently_from_a_refused_one():
     never = bradley_terry(baseball(), n_boot=0).summary().lower()
-    refused = bradley_terry(tiny_cycle(), n_boot=500, seed=0).summary().lower()
+    refused = bradley_terry(double_cycle(), n_boot=500, seed=0).summary().lower()
     assert "no interval" in never and "requested" in never
     assert "no interval" in refused and "resample" in refused
     assert "requested" not in refused
 
 
 def test_undefined_resamples_are_counted_and_the_interval_refused():
-    """Three comparisons in a ring. A resample missing one has no maximum.
+    """Two comparisons on each edge of a ring. A resample missing an edge has
+    no maximum.
 
-    All three rows have to be drawn for the ring to close, which happens on
-    6 of the 27 equally likely draws, so about a fifth of the resamples
-    survive. That is far below the share this reports through.
+    All three edges have to be drawn for the ring to close. Six draws hit
+    all three edges in 540 of the 729 equally likely ways, so about three
+    quarters of the resamples survive. That is below the share this reports
+    through.
     """
-    r = bradley_terry(tiny_cycle(), n_boot=2000, seed=0)
+    r = bradley_terry(double_cycle(), n_boot=2000, seed=0)
     assert r.has_fit is True
     assert r.n_boot == 2000
-    assert r.n_boot_usable / r.n_boot == pytest.approx(6 / 27, abs=0.05)
+    assert r.n_boot_usable / r.n_boot == pytest.approx(540 / 729, abs=0.05)
     assert r.has_interval is False
     assert r.ratings["ci_low"].isna().all()
     assert r.n_separable == 0
@@ -1640,7 +1649,7 @@ def test_healthy_data_uses_every_resample():
 
 
 def test_a_refused_interval_says_how_many_resamples_failed():
-    r = bradley_terry(tiny_cycle(), n_boot=2000, seed=0)
+    r = bradley_terry(double_cycle(), n_boot=2000, seed=0)
     assert "2000" in r.summary()
     assert str(r.n_boot - r.n_boot_usable) in r.summary()
 
@@ -1663,16 +1672,21 @@ def test_bootstrap_covers_at_the_claimed_rate():
     95% of the time is the true rating less the true average, moved onto the
     reported scale by the mean of the reported ratings.
 
-    The band is wide on purpose and the low end is the reason. A percentile
-    bootstrap undercovers at this size, and it does so here. Coverage is
-    about 0.92 at 120 comparisons per pair, climbing to about 0.94 at 200
-    and 300, which is the finite-sample shortfall behaving as it should
-    rather than a bug.
     Trials are independent and the five ratings inside a trial are not, so
     the standard error is clustered on the trial. At 120 trials it is about
-    0.012, which puts 0.88 roughly 3.7 errors below the expected 0.923 and
-    0.98 roughly 4.9 above. Both edges clear the noise by a wide margin, and
-    an implementation with intervals half the right width lands near 0.70.
+    0.012. These seeds give 0.923. An implementation with intervals half
+    the right width lands near 0.70.
+
+    Band arithmetic. examples/coverage_validation_study.py ran 1,200 trials
+    of this design on seed 2416 and measured 0.9440, clustered standard
+    error 0.0032. So 0.923 here is a low draw, about 1.8 errors under it.
+    An earlier version of this docstring called 0.92 the expected coverage
+    at 120 comparisons per pair, and the longer run does not bear that out.
+    The band is 0.9440 plus or minus 3.29 times sqrt(0.0116 ** 2 + 0.0032
+    ** 2) = 0.0397, so 0.904 to 0.984, a false-alarm rate of 0.001 under a
+    normal approximation. The high edge stays at the old 0.98. Power
+    against a true coverage moved by 3 and 1.5 points down and 1.5 and 3
+    up: 0.24, 0.03, 0.02, 0.23.
     """
     truth = {"a": 1.0, "b": 0.5, "c": 0.0, "d": -0.5, "e": -1.0}
     centre = np.mean(list(truth.values()))
@@ -1687,7 +1701,7 @@ def test_bootstrap_covers_at_the_claimed_rate():
             target = truth[m] - centre + shift
             if table.loc[m, "ci_low"] <= target <= table.loc[m, "ci_high"]:
                 covered += 1
-    assert 0.88 <= covered / total <= 0.98
+    assert 0.904 <= covered / total <= 0.98
 
 
 # --------------------------------------------------------------------------
@@ -1884,11 +1898,18 @@ def test_item_gap_intervals_cover_at_the_claimed_rate_on_clustered_data():
     Measured over 150 trials on these seeds the item interval covered 0.930,
     with a standard error of 0.009 clustered on the trial, since the ten
     gaps in a trial are not independent. A percentile bootstrap on 60
-    clusters runs a little short of 95%, the way the rating coverage test
-    above does on its own design. The band is 0.89 to 0.97, about 4.4 errors
-    either side. On the same data the comparison bootstrap covered 0.848,
-    with intervals about 78% as wide. That shortfall is what the item
-    default exists to fix, and it falls outside the band.
+    clusters runs a little short of 95%. On the same data the comparison
+    bootstrap covered 0.848, with intervals about 78% as wide. That
+    shortfall is what the item default exists to fix, and it falls outside
+    the band.
+
+    Band arithmetic. examples/coverage_validation_study.py ran 1,500 trials
+    of this design on seed 2417 and measured 0.9325, clustered standard
+    error 0.0027. The band is 0.9325 plus or minus 3.29 times
+    sqrt(0.0090 ** 2 + 0.0027 ** 2) = 0.0310, so 0.901 to 0.964, a
+    false-alarm rate of 0.001 under a normal approximation. It replaces 0.89
+    to 0.97. Power against a true coverage moved by 3 and 1.5 points down
+    and 1.5 and 3 up: 0.44, 0.05, 0.02, 0.41.
     """
     theta = np.array([0.8, 0.4, 0.0, -0.4, -0.8])
     target = fitted_limit_gaps(theta, 0.7)
@@ -1904,7 +1925,7 @@ def test_item_gap_intervals_cover_at_the_claimed_rate_on_clustered_data():
             if low <= target[(a, b)] <= high:
                 covered += 1
     assert total == 150 * 10
-    assert 0.89 <= covered / total <= 0.97
+    assert 0.901 <= covered / total <= 0.964
 
 
 def test_copies_of_one_comparison_add_nothing_when_items_are_resampled():
@@ -2254,18 +2275,20 @@ def test_row_order_does_not_change_the_fit():
 # --------------------------------------------------------------------------
 
 def test_two_models_make_one_pair_in_the_singular():
-    """Two models tied twice, the smallest data with a fit and an item
-    bootstrap. It said "0 of 1 pairs is separable"."""
-    r = bradley_terry(frame([("a", "b", "tie"), ("a", "b", "tie")]), seed=0)
+    """Two models with three wins each and two ties. It said "0 of 1 pairs
+    is separable"."""
+    r = bradley_terry(record(3, 3, 2), seed=0)
     assert (r.n_pairs, r.n_separable) == (1, 0)
     assert r.has_interval
     assert r.summary() == (
-        "Bradley-Terry ratings for 2 models from 2 comparisons (ties split, 2 "
+        "Bradley-Terry ratings for 2 models from 8 comparisons (ties split, 2 "
         "of them). 0 of 1 pair is separable at 95%, meaning the interval on "
         "the gap between the two ratings excludes zero. This data does not "
         "establish an order for any pair. A ranking built on it puts the "
         "models in a line this data has not established. That does not mean "
-        "the models are level. More comparisons could separate them. Ratings "
+        "the models are level. More comparisons could separate them. The "
+        "intervals resample the 8 items, so 8 is the sample size behind "
+        "them. Ratings "
         "are anchored on a at 0. Only differences between models mean "
         "anything, and adding the same amount to every rating would change "
         "nothing about the fit or about which pairs separate."
@@ -2288,29 +2311,36 @@ def test_one_separable_pair_takes_a_singular_verb():
     assert r.summary() == (
         "Bradley-Terry ratings for 3 models from 18 comparisons (ties split). "
         "1 of 3 pairs is separable at 95%, meaning the interval on the gap "
-        "between the two ratings excludes zero. For the other 2 pairs the "
+        "between the two ratings excludes zero. Each pair's interval is read "
+        "on its own, so across 3 pairs some separations can come from chance. "
+        "For the other 2 pairs the "
         "interval includes zero, so this data does not establish an order for "
         "those pairs in either direction. That does not mean the models are "
         "level. More comparisons could separate them. A leaderboard that puts "
         "those models in a line is showing an order this data has not "
-        "established. Ratings are anchored on a at 0. Only differences "
+        "established. The intervals resample the 18 items, so 18 is the "
+        "sample size behind them. Ratings are anchored on a at 0. Only "
+        "differences "
         "between models mean anything, and adding the same amount to every "
         "rating would change nothing about the fit or about which pairs "
         "separate."
     )
 
 
+SEED_WITHOUT_THE_LAST = 3
+
+
 def test_one_resample_is_counted_in_the_singular():
-    """Two comparisons, one each way, and one resample. At seed 0 it draws
-    the same comparison twice and leaves a model unbeaten. It said "1 of 1
+    """Six comparisons, five one way, and one resample. At this seed it
+    misses the sixth comparison and leaves a model unbeaten. It said "1 of 1
     resamples"."""
-    data = frame([("a", "b", "a"), ("a", "b", "b")])
-    r = bradley_terry(data, n_boot=1, seed=0)
+    assert 5 not in np.random.default_rng(SEED_WITHOUT_THE_LAST).integers(0, 6, 6)
+    r = bradley_terry(record(5, 1, 0), n_boot=1, seed=SEED_WITHOUT_THE_LAST)
     assert (r.n_boot, r.n_boot_usable) == (1, 0)
     assert r.summary() == (
-        "Bradley-Terry ratings for 2 models from 2 comparisons (ties split). "
-        "No interval: 1 of 1 resample came back undefined, above the 10% this "
-        "reports through. A resample that misses a comparison can leave a "
+        "Bradley-Terry ratings for 2 models from 6 comparisons (ties split). "
+        "There is no interval. 1 of 1 resample came back undefined, above the "
+        "10% this reports through. A resample that misses a comparison can leave a "
         "model unbeaten inside it, and those resamples are the ones with the "
         "widest ratings, so percentiles of the rest would understate the "
         "spread. Without an interval no pair can be called separable. Ratings "
@@ -2318,6 +2348,55 @@ def test_one_resample_is_counted_in_the_singular():
         "anything, and adding the same amount to every rating would change "
         "nothing about the fit or about which pairs separate."
     )
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_one_usable_resample_is_not_counted_as_undefined(seed):
+    """Ten comparisons on ten items, five won by a, one by b and four tied,
+    and one resample. The resample came back usable, and the interval was
+    dropped because a percentile interval needs at least two. The summary
+    said "0 of 1 resample came back undefined, above the 10%"."""
+    r = bradley_terry(record(5, 1, 4), n_boot=1, seed=seed)
+    assert (r.n_boot, r.n_boot_usable, r.has_interval) == (1, 1, False)
+    text = r.summary()
+    assert "came back undefined" not in text
+    assert text.startswith(
+        "Bradley-Terry ratings for 2 models from 10 comparisons (ties split, "
+        "4 of them). There is no interval. 1 of 1 resample came back usable, "
+        "and a percentile interval needs at least two. Run this again with "
+        "more resamples, such as 1000. Without an interval no pair can be "
+        "called separable. "
+    )
+
+
+def test_the_count_of_undefined_resamples_is_true_for_every_n_boot():
+    """Two small records, n_boot from 1 to 12 and ten seeds each. Five wins
+    and one loss leave a model unbeaten in some resamples, and five wins,
+    one loss and four ties do not. Every count of undefined resamples the
+    summary gives is the count of resamples left out, at least one, and
+    more than 10% of those drawn. A summary that says one came back usable
+    is one where it did and there was only one."""
+    import re
+
+    undefined = re.compile(
+        r"(\d+) of (\d+) resamples? came back undefined, above the 10%"
+    )
+    usable = re.compile(r"(\d+) of (\d+) resamples? came back usable")
+    counted = 0
+    for ties in (0, 4):
+        for n_boot in range(1, 13):
+            for seed in range(10):
+                r = bradley_terry(record(5, 1, ties), n_boot=n_boot, seed=seed)
+                text = r.summary()
+                for k, n in undefined.findall(text):
+                    counted += 1
+                    k, n = int(k), int(n)
+                    assert (n, k) == (n_boot, n_boot - r.n_boot_usable)
+                    assert k >= 1 and 10 * k > n
+                for k, n in usable.findall(text):
+                    assert (int(k), int(n), r.n_boot_usable) == (1, 1, 1)
+                    assert not r.has_interval
+    assert counted > 0
 
 
 def test_a_missing_item_id_on_the_only_comparison_is_singular():
@@ -2372,3 +2451,1778 @@ def test_two_missing_item_ids_name_the_first():
         "resample='comparisons' to resample comparisons one at a time, which "
         "treats every judgement as independent."
     )
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 regressions
+#
+# Each test below was run against the 0.6.0 code before the fix, and the
+# failures are recorded in outputs/release-0.7.0/evidence/wave1-D.md. Every
+# reference value comes from code in this file written from the definition,
+# from scipy, or from a closed form. None comes from the function under test.
+# --------------------------------------------------------------------------
+
+import evalaudit.pairwise as pairwise  # noqa: E402
+from scipy.sparse import csr_matrix  # noqa: E402
+from scipy.sparse.csgraph import (  # noqa: E402
+    breadth_first_order,
+    connected_components,
+)
+
+
+def traversal_reach(adjacency):
+    """Reachability by breadth-first search from every node, one at a time.
+
+    scipy's traversal on a sparse graph, with no matrix products anywhere,
+    so it shares nothing with the package's closure but the answer. A node
+    always reaches itself.
+    """
+    m = len(adjacency)
+    graph = csr_matrix(np.asarray(adjacency, dtype=np.int8))
+    out = np.zeros((m, m), dtype=bool)
+    for start in range(m):
+        found = breadth_first_order(
+            graph, start, directed=True, return_predecessors=False
+        )
+        out[start, found] = True
+    return out
+
+
+def hub_adjacency(m):
+    """Two hubs, 0 and m - 1, that each played all m - 2 spokes and never
+    played each other. Hub to hub runs through exactly m - 2 spokes, so at
+    m = 258 the number of two-step paths between the hubs is 256."""
+    adj = np.zeros((m, m), dtype=bool)
+    adj[0, 1:m - 1] = adj[1:m - 1, 0] = True
+    adj[m - 1, 1:m - 1] = adj[1:m - 1, m - 1] = True
+    return adj
+
+
+def hub_names(m):
+    return [f"m{k:03d}" for k in range(m)]
+
+
+def hub_frame(m):
+    """The hub design as comparisons. Every spoke splits one win each way
+    with each hub, so every model has a finite rating."""
+    names = hub_names(m)
+    rows = []
+    for s in names[1:m - 1]:
+        for h in (names[0], names[m - 1]):
+            rows += [(h, s, h), (h, s, s)]
+    return frame(rows)
+
+
+def ring_frame(m):
+    """The first hub beat every spoke, every spoke beat the last hub, and the
+    last hub beat the first. Every model reaches every other through wins,
+    so the maximum exists. The first hub reaches the last through exactly
+    m - 2 spokes."""
+    names = hub_names(m)
+    first, last = names[0], names[m - 1]
+    rows = [(first, s, first) for s in names[1:m - 1]]
+    rows += [(s, last, s) for s in names[1:m - 1]]
+    rows += [(last, first, last)]
+    return frame(rows)
+
+
+@pytest.mark.parametrize("m", [255, 256, 257, 258, 514])
+def test_reachability_matches_a_traversal_at_and_past_256_models(m):
+    """EA-020. The closure multiplied uint8 matrices, which count modulo 256.
+
+    A count of two-step paths that lands on a multiple of 256 wrapped to
+    zero and read as no path. Below 258 models no count between two models
+    that are not yet joined can reach 256, so 255, 256 and 257 were already
+    right and are kept as guards. 258 and 514 put exactly 256 and 512 paths
+    between the hubs.
+    """
+    adj = hub_adjacency(m)
+    expected = traversal_reach(adj)
+    assert expected.all()
+    n_groups, _ = connected_components(adj, directed=False)
+    assert n_groups == 1
+    reach = pairwise._reachable(adj[None])[0]
+    assert np.array_equal(reach, expected)
+
+
+def test_a_258_model_hub_is_one_connected_group():
+    """EA-020 through the public function. It said 2 groups that never met."""
+    data = hub_frame(258)
+    played = np.zeros((258, 258), dtype=bool)
+    index = {name: k for k, name in enumerate(hub_names(258))}
+    for a, b in zip(data["model_a"], data["model_b"]):
+        played[index[a], index[b]] = played[index[b], index[a]] = True
+    assert connected_components(played, directed=False)[0] == 1
+
+    r = bradley_terry(data, n_boot=0)
+    assert r.connected is True
+    assert len(r.comparable_groups) == 1
+    assert r.has_fit is True
+    assert "never met" not in r.summary()
+
+
+def test_a_258_model_ring_of_wins_meets_fords_condition():
+    """EA-020 in Ford's condition. Every model reaches every other through
+    wins, which scipy confirms, and the fit has to exist. It named all 258
+    models as never having lost."""
+    data = ring_frame(258)
+    names = hub_names(258)
+    index = {name: k for k, name in enumerate(names)}
+    beat = np.zeros((258, 258), dtype=bool)
+    for a, b, w in zip(data["model_a"], data["model_b"], data["winner"]):
+        loser = b if w == a else a
+        beat[index[w], index[loser]] = True
+    assert connected_components(beat, directed=True, connection="strong")[0] == 1
+
+    r = bradley_terry(data, n_boot=0)
+    assert r.connected is True
+    assert r.undefeated == ()
+    assert r.winless == ()
+    assert r.has_fit is True
+
+
+def test_the_resample_check_sees_a_258_model_hub_as_usable():
+    """EA-020 in the bootstrap. The usability check runs the same closure
+    on a stack of resamples, and the hub design called every one unusable."""
+    adj = hub_adjacency(258).astype(float)
+    stack = np.stack([adj, adj * 2.0, adj])
+    assert pairwise._usable(stack).all()
+
+
+def random_graphs(m, seed):
+    """A stack of directed graphs of one size, of the shapes that matter.
+
+    Sparse, dense, split into two blocks, one with a model that never won (a
+    zero row) and one with a model that never lost (a zero column).
+    """
+    rng = np.random.default_rng(seed)
+    sparse = rng.random((m, m)) < 1.5 / m
+    dense = rng.random((m, m)) < 0.5
+    split = rng.random((m, m)) < 0.3
+    half = m // 2
+    split[:half, half:] = False
+    split[half:, :half] = False
+    no_win = rng.random((m, m)) < 0.2
+    no_win[0, :] = False
+    no_loss = rng.random((m, m)) < 0.2
+    no_loss[:, 1] = False
+    stack = np.stack([sparse, dense, split, no_win, no_loss])
+    for g in stack:
+        np.fill_diagonal(g, False)
+    return stack
+
+
+@pytest.mark.parametrize("m,seed", [(3, 0), (7, 1), (40, 2), (260, 3), (300, 4)])
+def test_reachability_matches_a_traversal_on_assorted_graphs(m, seed):
+    """EA-020. The closure on a whole stack at once, the shape the bootstrap
+    hands it, against a traversal of each graph on its own."""
+    stack = random_graphs(m, seed)
+    reach = pairwise._reachable(stack)
+    assert reach.shape == stack.shape
+    for k, graph in enumerate(stack):
+        assert np.array_equal(reach[k], traversal_reach(graph)), k
+
+
+def test_reachability_in_a_long_chain_needs_every_squaring():
+    """A path through all m models is the longest any closure has to find."""
+    m = 300
+    chain = np.zeros((m, m), dtype=bool)
+    chain[np.arange(m - 1), np.arange(1, m)] = True
+    reach = pairwise._reachable(chain[None])[0]
+    assert np.array_equal(reach, np.triu(np.ones((m, m), dtype=bool)))
+
+
+def forced_newton_cap(monkeypatch, steps):
+    monkeypatch.setattr(pairwise, "_MAX_NEWTON", steps)
+
+
+def test_a_fit_that_runs_out_of_newton_steps_is_refused(monkeypatch):
+    """EA-021. With one Newton step allowed, the full-data fit cannot reach
+    the maximum on the baseball table. It used to hand back the one-step
+    numbers as if they were the ratings."""
+    forced_newton_cap(monkeypatch, 1)
+    r = bradley_terry(baseball(), n_boot=50, seed=0)
+    assert r.converged is False
+    assert r.has_fit is False
+    assert r.ratings["rating"].isna().all()
+    assert r.pairs.empty
+    assert r.n_boot_usable == 0
+    text = r.summary()
+    assert text.startswith("No ratings.")
+    assert "did not converge" in text
+    assert to_elo(r).converged is False
+
+
+def test_a_converged_fit_says_so():
+    r = bradley_terry(baseball(), n_boot=0)
+    assert r.converged is True
+    assert r.has_fit is True
+    assert to_elo(r).converged is True
+
+
+def two_model_record(wins, losses):
+    return frame([("a", "b", "a")] * wins + [("a", "b", "b")] * losses)
+
+
+def test_unconverged_resamples_are_counted_and_set_aside(monkeypatch):
+    """EA-021 in the bootstrap. Two models, a takes 33 of 40.
+
+    The full fit lands on log(33 / 7) and the cap is set just high enough
+    for it. A resample is undefined when a won all 40 or none, which is
+    counted here from the draws with no fitting. Resamples with a more
+    lopsided record than the data need more Newton steps than the cap allows.
+    Every resample has to be one of usable, undefined or unconverged, and
+    the unconverged ones must not reach the percentiles. They are under a
+    tenth of the resamples, so there is an interval to check.
+    """
+    data = two_model_record(33, 7)
+    steps = 0
+    while True:
+        steps += 1
+        forced_newton_cap(monkeypatch, steps)
+        if bradley_terry(data, n_boot=0).converged:
+            break
+    r = bradley_terry(data, n_boot=2000, seed=3, resample="comparisons")
+    assert r.converged is True
+
+    a_won = (data["winner"] == "a").to_numpy()
+    draws = np.random.default_rng(3).integers(0, 40, size=(2000, 40))
+    wins = a_won[draws].sum(axis=1)
+    undefined = int(((wins == 0) | (wins == 40)).sum())
+
+    assert r.n_boot_unconverged > 0
+    assert r.n_boot_usable + r.n_boot_unconverged + undefined == 2000
+    assert "did not converge" in r.summary()
+
+    # Every kept resample solved its own score equation, so its gap is the
+    # closed form log(W / (n - W)). The further that is from zero the more
+    # steps it takes, so the ones set aside are the most lopsided.
+    defined = (wins > 0) & (wins < 40)
+    gaps = np.log(wins[defined] / (40 - wins[defined]))
+    kept = gaps[np.argsort(np.abs(gaps))][:r.n_boot_usable]
+    low, high = np.percentile(kept, [2.5, 97.5])
+    assert high < np.percentile(gaps, 97.5) - 0.1
+    assert r.has_interval
+    row = r.pairs.iloc[0]
+    assert row["ci_low"] == pytest.approx(low, abs=1e-7)
+    assert row["ci_high"] == pytest.approx(high, abs=1e-7)
+
+
+def test_the_default_cap_converges_every_resample_on_ordinary_data():
+    r = bradley_terry(baseball(), n_boot=300, seed=0)
+    assert r.n_boot_unconverged == 0
+    assert r.n_boot_usable == 300
+    assert "did not converge" not in r.summary()
+
+
+@pytest.mark.parametrize("wins", [10, 1000, 100000])
+def test_a_lopsided_two_model_record_converges_to_the_closed_form(wins):
+    """Hard but convergent. a beats b wins times and loses once, and the
+    gap is log(wins) exactly."""
+    r = bradley_terry(two_model_record(wins, 1), n_boot=0, reference="b")
+    assert r.converged is True
+    assert ratings_dict(r)["a"] == pytest.approx(math.log(wins), abs=1e-9)
+
+
+def chain_credit(m, big):
+    """Each model beats the next ``big`` times and loses to it once."""
+    credit = np.zeros((m, m))
+    for k in range(m - 1):
+        credit[k, k + 1] = big
+        credit[k + 1, k] = 1.0
+    return credit
+
+
+def dense_credit(m, per_pair, seed):
+    """Expected credits for a round robin of ``per_pair`` comparisons a pair
+    at random true ratings. Big enough that the absolute gradient tolerance
+    sits below what double precision can resolve."""
+    theta = np.random.default_rng(seed).normal(size=m)
+    p = 1.0 / (1.0 + np.exp(-(theta[:, None] - theta[None, :])))
+    credit = per_pair * p
+    np.fill_diagonal(credit, 0.0)
+    return credit
+
+
+@pytest.mark.parametrize(
+    "credit",
+    [
+        chain_credit(10, 1e5),
+        chain_credit(10, 1e6),
+        dense_credit(20, 1e5, 0),
+        dense_credit(100, 1e4, 1),
+    ],
+    ids=["chain-1e5", "chain-1e6", "dense-20x1e5", "dense-100x1e4"],
+)
+def test_hard_but_convergent_designs_converge(credit):
+    """Hard but convergent, checked against BFGS on the same credits.
+
+    The two dense boards are the shape of a large public arena. On them the
+    gradient never gets under 1e-11, because the credits are millions and
+    double precision resolves them to about 1e-10. The fit is at the maximum
+    all the same, and it has to say so. Each chain is a
+    run of near sweeps, with gaps of log(1e5) and log(1e6) between
+    neighbours.
+    """
+    r, ok = pairwise._fit(credit[None])
+    assert ok.tolist() == [True]
+    rating = r[0] - r[0][0]
+    if credit.shape[0] == 10:
+        steps = np.log(credit[np.arange(9), np.arange(1, 10)])
+        expected = -np.concatenate([[0.0], np.cumsum(steps)])
+        assert rating == pytest.approx(expected, abs=1e-6)
+    else:
+        reference = direct_refit(credit / credit.max(), 0)
+        assert rating == pytest.approx(reference, abs=1e-5)
+
+
+def test_a_record_double_precision_cannot_resolve_is_flagged():
+    """Three models, each beating the next 1e60 times to once. The maximum
+    exists, 138 log-odds apart. The Hessian entries are of order 1e59, so
+    the 1/m that fills in its flat direction is lost to rounding beside
+    them, and the matrix stays singular. The first Newton step has no
+    solution, and the fit has to report that it did not converge rather
+    than hand back where it stopped. Running out of Newton steps is tested
+    through forced_newton_cap.
+    """
+    r, ok = pairwise._fit(chain_credit(3, 1e60)[None])
+    assert ok.tolist() == [False]
+
+
+def test_a_chain_of_trillion_to_one_sweeps_reaches_its_maximum():
+    """At those odds a win probability is one to within 1e-12. Subtracting
+    wins from expected wins lost the answer in rounding, and the fit was
+    reported as not converged. The maximum is log(1e12) between
+    neighbours."""
+    r, ok = pairwise._fit(chain_credit(3, 1e12)[None])
+    assert ok.tolist() == [True]
+    assert -np.diff(r[0]) == pytest.approx([math.log(1e12)] * 2, abs=1e-9)
+
+
+def test_one_resample_that_never_settles_does_not_hold_up_the_rest():
+    """A block mixing an unresolvable record with an ordinary one. The
+    ordinary one converges and gives the same ratings it gives alone."""
+    easy = chain_credit(3, 3.0)
+    hard = chain_credit(3, 1e60)
+    alone, ok_alone = pairwise._fit(easy[None])
+    mixed, ok = pairwise._fit(np.stack([hard, easy]))
+    assert ok.tolist() == [False, True]
+    assert ok_alone.tolist() == [True]
+    assert mixed[1] == pytest.approx(alone[0], abs=1e-12)
+
+
+# EA-022. What item_id is.
+
+def test_docstring_says_item_id_is_the_sampling_cluster():
+    doc = " ".join(bradley_terry.__doc__.split())
+    assert "sampling cluster" in doc
+    assert "resampled together" in doc
+    assert "no comparison id" in doc
+
+
+def clustered_frame(seed=0):
+    return clustered_benchmark(
+        np.array([0.6, 0.2, -0.2, -0.6]), n_items=40, per_item=12, tau=0.5,
+        seed=seed,
+    )
+
+
+def test_reordered_rows_leave_the_point_fit_identical():
+    data = clustered_frame()
+    shuffled = data.sample(frac=1.0, random_state=11).reset_index(drop=True)
+    a = bradley_terry(data, n_boot=200, seed=0)
+    b = bradley_terry(shuffled, n_boot=200, seed=0)
+    pd.testing.assert_frame_equal(
+        a.ratings[["model", "rating", "n_comparisons"]],
+        b.ratings[["model", "rating", "n_comparisons"]],
+        atol=1e-10,
+    )
+
+
+def first_appearance_order(data):
+    return list(dict.fromkeys(data["item_id"]))
+
+
+def test_rows_shuffled_inside_the_item_order_give_identical_intervals():
+    """Items are numbered in the order they first appear. Moving rows around
+    without changing that order leaves every draw the same, so the
+    intervals agree to rounding."""
+    data = clustered_frame()
+    order = first_appearance_order(data)
+    shuffled = data.sample(frac=1.0, random_state=5)
+    rank = {item: k for k, item in enumerate(order)}
+    regrouped = shuffled.assign(
+        _rank=shuffled["item_id"].map(rank)
+    ).sort_values("_rank", kind="mergesort").drop(columns="_rank")
+    assert first_appearance_order(regrouped) == order
+    assert not regrouped.index.equals(data.index)
+
+    a = bradley_terry(data, n_boot=300, seed=4)
+    b = bradley_terry(regrouped.reset_index(drop=True), n_boot=300, seed=4)
+    for column in ("difference", "ci_low", "ci_high"):
+        assert np.allclose(a.pairs[column], b.pairs[column], atol=1e-9)
+
+
+def test_reordering_the_items_moves_intervals_by_monte_carlo_error_only():
+    """Shuffling rows renumbers the items, so a seed draws different items
+    and the intervals move by Monte Carlo error.
+
+    The bounds come from measuring that error. Over 30 data sets of this
+    shape at 2000 resamples, a shuffled copy against the original on one
+    seed put the average relative difference in gap width across the six
+    pairs at a spread of 0.017, never past 0.035, and no single pair
+    differed by more than 0.100. The test allows 0.06 on the average, about
+    3.5 spreads, and 0.15 on any one pair. A change that made the item
+    numbering feed into the fit would move the point estimates, which the
+    test above pins exactly."""
+    data = clustered_frame(seed=2)
+    shuffled = data.sample(frac=1.0, random_state=9).reset_index(drop=True)
+    assert first_appearance_order(shuffled) != first_appearance_order(data)
+    a = bradley_terry(data, n_boot=2000, seed=1)
+    b = bradley_terry(shuffled, n_boot=2000, seed=1)
+
+    def widths(result):
+        table = result.pairs.set_index(["model_a", "model_b"])
+        return (table["ci_high"] - table["ci_low"]).sort_index()
+
+    relative = widths(b) / widths(a) - 1.0
+    assert len(relative) == 6
+    assert abs(relative.mean()) < 0.06
+    assert relative.abs().max() < 0.15
+
+
+def test_duplicate_rows_are_counted_as_separate_judgements():
+    """There is no comparison id, so two identical rows are two judgements.
+    Doubling every row doubles the counts and leaves the fit where it was,
+    and with items resampled the intervals are the same draws on doubled
+    credits."""
+    data = clustered_frame()
+    doubled = pd.concat([data, data], ignore_index=True)
+    a = bradley_terry(data, n_boot=300, seed=6)
+    b = bradley_terry(doubled, n_boot=300, seed=6)
+    assert b.n_comparisons == 2 * a.n_comparisons
+    assert b.n_items == a.n_items
+    assert list(b.ratings["n_comparisons"]) == [
+        2 * n for n in a.ratings["n_comparisons"]
+    ]
+    for column in ("difference", "ci_low", "ci_high"):
+        assert np.allclose(a.pairs[column], b.pairs[column], atol=1e-8)
+
+
+def strongly_connected(credit):
+    beat = credit > 0
+    return traversal_reach(beat).all()
+
+
+def item_bootstrap_by_hand(comparisons, n_boot, seed, confidence=0.95):
+    """A cluster bootstrap written from the definition.
+
+    Items are numbered in order of first appearance, each resample draws
+    that many item numbers with the house draw, every row of a drawn item is
+    tallied once per draw by a loop, undefined resamples are dropped by a
+    traversal, and each kept one is fitted by BFGS.
+    """
+    models = all_models(comparisons)
+    index = {name: k for k, name in enumerate(models)}
+    m = len(models)
+    items = first_appearance_order(comparisons)
+    rows_of = {item: [] for item in items}
+    for item, a, b, w in zip(
+        comparisons["item_id"], comparisons["model_a"],
+        comparisons["model_b"], comparisons["winner"],
+    ):
+        share = 0.5 if is_tie(w) else float(w == a)
+        rows_of[item].append((index[a], index[b], share))
+
+    draws = np.random.default_rng(seed).integers(
+        0, len(items), size=(n_boot, len(items))
+    )
+    fits = []
+    for picks in draws:
+        credit = np.zeros((m, m))
+        for k in picks:
+            for i, j, share in rows_of[items[k]]:
+                credit[i, j] += share
+                credit[j, i] += 1.0 - share
+        if strongly_connected(credit):
+            fits.append(direct_refit(credit, 0))
+    fits = np.array(fits)
+
+    tail = 100 * (1 - confidence) / 2
+    out = {}
+    for i in range(m):
+        for j in range(i + 1, m):
+            gap = fits[:, i] - fits[:, j]
+            out[(models[i], models[j])] = (
+                float(np.percentile(gap, tail)),
+                float(np.percentile(gap, 100 - tail)),
+            )
+    return out, len(fits)
+
+
+def test_unbalanced_items_match_a_cluster_bootstrap_written_by_hand():
+    """Items carrying 1 to 60 comparisons each. The package's intervals have
+    to be the hand-written cluster bootstrap's on the same draws."""
+    rng = np.random.default_rng(12)
+    sizes = [1, 1, 2, 3, 5, 8, 13, 21, 34, 60, 2, 4, 9, 17, 1, 40]
+    theta = {"a": 0.5, "b": 0.0, "c": -0.4}
+    names = list(theta)
+    rows = []
+    for k, size in enumerate(sizes):
+        for _ in range(size):
+            i, j = rng.choice(3, size=2, replace=False)
+            a, b = names[i], names[j]
+            p = 1.0 / (1.0 + math.exp(-(theta[a] - theta[b])))
+            rows.append((f"item{k}", a, b, a if rng.random() < p else b))
+    data = pd.DataFrame(rows, columns=["item_id", "model_a", "model_b", "winner"])
+
+    r = bradley_terry(data, n_boot=200, seed=8)
+    gaps, kept = item_bootstrap_by_hand(data, n_boot=200, seed=8)
+    assert r.n_boot_usable == kept
+    assert r.has_interval
+    for _, row in r.pairs.iterrows():
+        low, high = oriented(gaps, row["model_a"], row["model_b"])
+        assert row["ci_low"] == pytest.approx(low, abs=1e-6)
+        assert row["ci_high"] == pytest.approx(high, abs=1e-6)
+
+
+@pytest.mark.parametrize("missing", [None, float("nan"), pd.NA])
+def test_every_kind_of_missing_item_id_is_refused_with_the_count(missing):
+    data = baseball().astype({"item_id": object})
+    data.loc[[3, 7], "item_id"] = missing
+    with pytest.raises(ValueError) as excinfo:
+        bradley_terry(data, n_boot=10, seed=0)
+    message = str(excinfo.value)
+    assert message.startswith("item_id is missing on 2 of 273 comparisons")
+    assert "resample='comparisons'" in message
+
+
+# EA-026. Resample counts and the Elo scale.
+
+@pytest.mark.parametrize("n_boot", [True, False, 10.5, 200.0, "200"])
+def test_n_boot_that_is_not_a_whole_number_is_refused(n_boot):
+    with pytest.raises(ValueError, match="n_boot must be"):
+        bradley_terry(baseball(), n_boot=n_boot, seed=0)
+
+
+def test_n_boot_as_a_numpy_integer_is_accepted():
+    r = bradley_terry(baseball(), n_boot=np.int64(50), seed=0)
+    assert r.n_boot == 50
+    assert type(r.n_boot) is int
+
+
+@pytest.mark.parametrize("scale", [float("nan"), float("inf"), -400.0, 0.0])
+def test_a_scale_that_is_not_a_finite_positive_number_is_refused(scale):
+    with pytest.raises(ValueError, match="scale must be"):
+        to_elo(bradley_terry(baseball(), n_boot=0), scale=scale)
+
+
+@pytest.mark.parametrize("base", [float("nan"), float("inf")])
+def test_a_base_that_is_not_finite_is_refused(base):
+    with pytest.raises(ValueError, match="base must be"):
+        to_elo(bradley_terry(baseball(), n_boot=0), base=base)
+
+
+# NEW-06. Model names.
+
+@pytest.mark.parametrize("missing", [None, float("nan")])
+@pytest.mark.parametrize("column", ["model_a", "model_b"])
+def test_a_missing_model_name_is_refused(column, missing):
+    data = baseball().astype({column: object})
+    data.loc[5, column] = missing
+    with pytest.raises(ValueError) as excinfo:
+        bradley_terry(data, n_boot=0)
+    message = str(excinfo.value)
+    assert message.startswith(f"{column} must name a model on every row")
+    assert "1 of 273 rows" in message
+
+
+def test_mixed_types_of_model_name_are_refused():
+    data = frame([(1, "b", 1), ("b", 1, "b")])
+    with pytest.raises(ValueError) as excinfo:
+        bradley_terry(data, n_boot=0)
+    message = str(excinfo.value)
+    assert message.startswith("model names must all be text or all be numbers")
+    assert "astype(str)" in message
+
+
+def test_booleans_mixed_with_numbers_are_refused():
+    """True equals 1 in Python, so the two would merge into one model."""
+    data = frame([(True, 2, True), (2, True, 2), (1, 2, 1)])
+    with pytest.raises(ValueError, match="model names must all be"):
+        bradley_terry(data, n_boot=0)
+
+
+def test_numbered_models_are_fine():
+    data = frame([(1, 2, 1), (2, 3, 2), (3, 1, 3), (1, 2, 2)])
+    r = bradley_terry(data, n_boot=0)
+    assert r.has_fit
+    assert sorted(r.ratings["model"]) == [1, 2, 3]
+
+
+# EA-025. A blank winner.
+
+def test_docstring_says_a_blank_winner_is_read_as_a_tie():
+    doc = " ".join(bradley_terry.__doc__.split())
+    assert "A missing winner is read as a tie" in doc
+
+
+def test_summary_counts_the_rows_with_no_winner():
+    blank = frame([("a", "b", None)] * 3 + [("a", "b", "a")] * 6
+                  + [("a", "b", "b")] * 2 + [("a", "b", "tie")])
+    r = bradley_terry(blank, n_boot=0)
+    assert r.n_ties == 4
+    assert r.n_missing_winners == 3
+    assert (
+        "3 rows had no winner recorded and were counted as ties. If a blank "
+        "means the judgement was never made, drop those rows before fitting."
+    ) in r.summary()
+    assert to_elo(r).n_missing_winners == 3
+
+
+def test_one_blank_winner_is_singular():
+    r = bradley_terry(
+        frame([("a", "b", float("nan"))] + [("a", "b", "a")] * 2
+              + [("a", "b", "b")]),
+        n_boot=0,
+    )
+    assert r.n_missing_winners == 1
+    assert "1 row had no winner recorded and was counted as a tie." in r.summary()
+
+
+def test_no_blank_winners_adds_no_sentence():
+    r = bradley_terry(baseball(), n_boot=0)
+    assert r.n_missing_winners == 0
+    assert "no winner recorded" not in r.summary()
+
+
+# NEW-07. Every separately unbeaten group is named.
+
+def source_groups(beat, models, incoming=True):
+    """Strong components with no arrow in (or out), from scipy."""
+    n, labels = connected_components(beat, directed=True, connection="strong")
+    out = []
+    for c in range(n):
+        inside = labels == c
+        edges = beat[~inside][:, inside] if incoming else beat[inside][:, ~inside]
+        if not edges.any():
+            out.append(tuple(models[k] for k in np.flatnonzero(inside)))
+    return sorted(out)
+
+
+def beat_matrix(data):
+    models = all_models(data)
+    index = {name: k for k, name in enumerate(models)}
+    beat = np.zeros((len(models), len(models)), dtype=bool)
+    for a, b, w in zip(data["model_a"], data["model_b"], data["winner"]):
+        if is_tie(w):
+            beat[index[a], index[b]] = beat[index[b], index[a]] = True
+        else:
+            loser = b if w == a else a
+            beat[index[w], index[loser]] = True
+    return beat, models
+
+
+def test_every_separately_unbeaten_model_is_named():
+    """a and b each beat c three times and never met. c and d split. Both a
+    and b never lost, and it named only a."""
+    data = frame(
+        [("a", "c", "a")] * 3 + [("b", "c", "b")] * 3
+        + [("c", "d", "c")] * 2 + [("c", "d", "d")] * 2
+    )
+    beat, models = beat_matrix(data)
+    assert source_groups(beat, models) == [("a",), ("b",)]
+
+    r = bradley_terry(data, n_boot=0)
+    assert r.has_fit is False
+    assert r.undefeated == ("a", "b")
+    assert r.undefeated_groups == (("a",), ("b",))
+    text = r.summary()
+    assert "a and b each never lost a comparison" in text
+
+
+def test_every_separately_winless_model_is_named():
+    data = frame(
+        [("a", "c", "a")] * 3 + [("a", "d", "a")] * 3
+        + [("a", "b", "a")] * 2 + [("a", "b", "b")] * 2
+        + [("b", "c", "b")] * 2 + [("b", "d", "b")] * 2
+    )
+    beat, models = beat_matrix(data)
+    assert source_groups(beat, models, incoming=False) == [("c",), ("d",)]
+    r = bradley_terry(data, n_boot=0)
+    assert r.winless == ("c", "d")
+    assert r.winless_groups == (("c",), ("d",))
+    assert r.undefeated_groups == (("a", "b"),)
+
+
+def test_several_unbeaten_groups_are_each_named():
+    data = frame(
+        [("a", "b", "a"), ("a", "b", "b")] + [("a", "e", "a")] * 2
+        + [("c", "d", "c"), ("c", "d", "d")] + [("c", "e", "c")] * 2
+    )
+    beat, models = beat_matrix(data)
+    assert source_groups(beat, models) == [("a", "b"), ("c", "d")]
+    r = bradley_terry(data, n_boot=0)
+    assert r.undefeated_groups == (("a", "b"), ("c", "d"))
+    text = r.summary()
+    assert "a and b; c and d" in text
+
+
+UNDEFEATED_ALPHA_SUMMARY = (
+    "No ratings. Every model was compared, and the fit still does not exist. "
+    "alpha never lost a comparison, so the likelihood keeps rising as its "
+    "rating goes up and there is no maximum to report. A rating needs every "
+    "model reachable from every other through a chain of wins, which a clean "
+    "sweep breaks. Report the record directly, or add comparisons that close "
+    "the chain."
+)
+
+WINLESS_GAMMA_SUMMARY = (
+    "No ratings. Every model was compared, and the fit still does not exist. "
+    "gamma never won a comparison, so the likelihood keeps rising as its "
+    "rating goes down and there is no maximum to report. A rating needs "
+    "every model reachable from every other through a chain of wins, which a "
+    "clean sweep breaks. Report the record directly, or add comparisons that "
+    "close the chain."
+)
+
+
+def test_the_single_unbeaten_sentences_are_unchanged():
+    """Guards for NEW-07. Copied from the 0.6.0 output by hand."""
+    assert bradley_terry(undefeated_alpha(), n_boot=0).summary() == (
+        UNDEFEATED_ALPHA_SUMMARY
+    )
+    assert bradley_terry(winless_gamma(), n_boot=0).summary() == (
+        WINLESS_GAMMA_SUMMARY
+    )
+
+
+def test_a_single_unbeaten_group_keeps_its_sentence():
+    """a and b split and both swept c and d, which split too. One unbeaten
+    group of two, one winless group of two."""
+    data = frame(
+        [("a", "b", "a"), ("a", "b", "b"), ("c", "d", "c"), ("c", "d", "d")]
+        + [(x, y, x) for x in "ab" for y in "cd"]
+    )
+    r = bradley_terry(data, n_boot=0)
+    assert r.undefeated == ("a", "b")
+    assert r.winless == ("c", "d")
+    assert (
+        "No model outside a and b ever beat a model inside it, so that "
+        "group's ratings run away from the rest and there is no maximum to "
+        "report."
+    ) in r.summary()
+
+
+# NEW-15. The block budget.
+
+def test_bootstrap_blocks_respect_the_budget_on_many_rows(monkeypatch):
+    """The block size read only the model count, so a long frame put every
+    resample in one block whatever the budget said."""
+    shapes = []
+    original = pairwise._Rows.credits
+
+    def spy(self, weights):
+        shapes.append(weights.shape)
+        return original(self, weights)
+
+    monkeypatch.setattr(pairwise._Rows, "credits", spy)
+    monkeypatch.setattr(pairwise, "_BLOCK_BUDGET", 20_000)
+    data = baseball()
+    bradley_terry(data, n_boot=300, seed=0, resample="comparisons")
+    boot = shapes[1:]
+    assert sum(s[0] for s in boot) == 300
+    assert all(s[0] * s[1] <= 20_000 for s in boot)
+
+
+def test_the_block_size_does_not_change_the_intervals(monkeypatch):
+    """Blocks are drawn one after another from one generator, so cutting the
+    run into more of them draws the same resamples."""
+    whole = bradley_terry(baseball(), n_boot=300, seed=0)
+    monkeypatch.setattr(pairwise, "_BLOCK_BUDGET", 5_000)
+    cut = bradley_terry(baseball(), n_boot=300, seed=0)
+    for column in ("difference", "ci_low", "ci_high"):
+        assert np.allclose(whole.pairs[column], cut.pairs[column], atol=1e-12)
+    assert whole.n_boot_usable == cut.n_boot_usable
+
+
+# EA-029. The frames on a result.
+
+def test_result_frames_share_no_memory_with_the_input_or_each_other():
+    data = baseball()
+    r = bradley_terry(data, n_boot=200, seed=0)
+    e = to_elo(r)
+    frames = [r.ratings, r.win_matrix, r.pairs, r.separable_pairs,
+              e.ratings, e.win_matrix, e.pairs, e.separable_pairs]
+    arrays = [data[c].to_numpy() for c in data.columns]
+    for k, f in enumerate(frames):
+        for column in f.columns:
+            values = f[column].to_numpy()
+            for other in frames[k + 1:]:
+                for c in other.columns:
+                    assert not np.shares_memory(values, other[c].to_numpy())
+            for source in arrays:
+                assert not np.shares_memory(values, source)
+
+
+def test_editing_a_result_frame_leaves_the_input_and_the_elo_copy_alone():
+    data = baseball()
+    before = data.copy()
+    r = bradley_terry(data, n_boot=200, seed=0)
+    e = to_elo(r)
+    elo_before = e.ratings.copy()
+    r.ratings.loc[0, "rating"] = 99.0
+    r.pairs.loc[0, "ci_low"] = 99.0
+    pd.testing.assert_frame_equal(data, before)
+    pd.testing.assert_frame_equal(e.ratings, elo_before)
+
+
+def test_editing_the_input_after_the_fit_leaves_the_result_alone():
+    data = baseball()
+    r = bradley_terry(data, n_boot=0)
+    kept = r.ratings.copy()
+    data.loc[:, "winner"] = "tie"
+    pd.testing.assert_frame_equal(r.ratings, kept)
+
+
+def test_docstring_says_the_freeze_is_top_level():
+    doc = " ".join(BTResult.__doc__.split())
+    assert "frozen" in doc
+    assert "in place" in doc
+
+
+# EA-023. Pointwise intervals.
+
+def test_docstrings_say_each_gap_interval_is_pointwise():
+    for doc in (BTResult.__doc__, bradley_terry.__doc__):
+        text = " ".join(doc.split())
+        assert "pointwise" in text
+        assert "no adjustment for the number of pairs" in text
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 3b, E2E-07. The separable count is pointwise, and the summary
+# says so beside the count. "22 of 28 pairs are separable at 95%" read as a
+# claim about the board as a whole.
+# --------------------------------------------------------------------------
+
+POINTWISE = (
+    "Each pair's interval is read on its own, so across {n} pairs some "
+    "separations can come from chance."
+)
+
+
+def test_the_separable_count_says_it_is_read_pair_by_pair():
+    truth = {"a": 0.55, "b": 0.35, "c": 0.15, "d": -0.05, "e": -0.3, "f": -0.7}
+    r = bradley_terry(simulate(truth, n_per_pair=40, seed=12), n_boot=600, seed=0)
+    assert 0 < r.n_separable < r.n_pairs == 15
+    text = r.summary()
+    assert (
+        f"{r.n_separable} of 15 pairs are separable at 95%, {SEPARABLE_MEANS} "
+        + POINTWISE.format(n=15)
+    ) in text
+
+
+def test_a_board_where_every_pair_separates_still_says_it():
+    data = simulate({"a": 2.0, "b": 0.0, "c": -2.0}, n_per_pair=200, seed=3)
+    r = bradley_terry(data, n_boot=400, seed=0)
+    assert r.n_separable == r.n_pairs == 3
+    assert POINTWISE.format(n=3) in r.summary()
+
+
+def test_nothing_is_said_about_chance_when_no_pair_separates():
+    r = bradley_terry(thin_four(), n_boot=400, seed=0)
+    assert r.n_separable == 0
+    assert "come from chance" not in r.summary()
+
+
+def test_nothing_is_said_about_chance_with_one_pair():
+    """One pair. Its interval is the whole family, so pointwise and
+    family-wise are the same thing."""
+    rows = [("a", "b", "a")] * 30 + [("a", "b", "b")] * 5
+    r = bradley_terry(frame(rows), seed=0)
+    assert (r.n_pairs, r.n_separable) == (1, 1)
+    assert "come from chance" not in r.summary()
+
+
+def test_the_docstring_cites_the_measured_false_separation_rate_and_its_design():
+    text = " ".join(BTResult.__doc__.split())
+    assert "38% to 43%" in text
+    assert "examples/simultaneous_coverage_study.py" in text
+    assert "six models" in text and "fifteen pairs" in text
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 5. Frames with pandas extension dtypes are read as plain values
+# (INP-04). A nullable string frame with a missing winner raised a raw
+# TypeError from float(), and categorical columns whose categories differ
+# raised "Categoricals can only be compared".
+# --------------------------------------------------------------------------
+
+def _extension_frame():
+    return pd.DataFrame({
+        "item_id": [1, 2, 3, 4, 5, 6, 7, 8],
+        "model_a": ["A", "B", "A", "C", "B", "C", "A", "B"],
+        "model_b": ["B", "C", "C", "A", "A", "B", "B", "C"],
+        "winner": ["A", "B", None, "A", "B", "C", "B", "tie"],
+    })
+
+
+@pytest.mark.parametrize("convert", [
+    lambda f: f.convert_dtypes(),
+    lambda f: f.astype("category"),
+    lambda f: f.astype({"model_a": "category", "model_b": "category",
+                        "winner": "category"}),
+    lambda f: f.astype({"winner": "string"}),
+], ids=["convert_dtypes", "all-category", "model-category", "string-winner"])
+@pytest.mark.parametrize("ties", ["split", "drop"])
+def test_extension_dtypes_fit_like_plain_columns(convert, ties):
+    plain = bradley_terry(_extension_frame(), ties=ties, n_boot=50, seed=1)
+    r = bradley_terry(convert(_extension_frame()), ties=ties, n_boot=50, seed=1)
+    pd.testing.assert_frame_equal(
+        r.ratings.astype({"model": object}),
+        plain.ratings.astype({"model": object}),
+    )
+    assert (r.n_ties, r.n_missing_winners, r.n_dropped) == (
+        plain.n_ties, plain.n_missing_winners, plain.n_dropped
+    )
+    assert r.summary() == plain.summary()
+
+
+def test_a_nullable_missing_winner_is_a_tie_like_none():
+    data = _extension_frame().convert_dtypes()
+    assert data["winner"].isna().sum() == 1
+    r = bradley_terry(data, n_boot=0)
+    assert r.n_missing_winners == 1
+    assert r.n_ties == 2
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 5. The summary says when the intervals' tails hold fewer than
+# one resample each (AUD-C8, INP-07 module side).
+# --------------------------------------------------------------------------
+
+def test_a_fit_from_ten_resamples_says_its_tails_are_empty():
+    data = simulate({"a": 1.0, "b": 0.0, "c": -1.0}, n_per_pair=60, seed=5)
+    thin = bradley_terry(data, n_boot=10, seed=0)
+    enough = bradley_terry(data, n_boot=40, seed=0)
+    assert thin.has_interval and enough.has_interval
+    assert (
+        " 10 resamples leave fewer than one in each tail of a 95% interval, "
+        "so the bounds sit at or near the most extreme resamples drawn and do "
+        "not estimate a 95% interval. Use at least 40 resamples, and 1000 or "
+        "more for anything you report."
+    ) in thin.summary()
+    assert "fewer than one in each tail" not in enough.summary()
+    # Elo carries the same intervals, so it says the same.
+    assert "fewer than one in each tail" in to_elo(thin).summary()
+
+
+# --------------------------------------------------------------------------
+# 0.7.0 wave 5. A level check on the gap intervals that does not depend on
+# a coverage band (TESTS-1). The coverage test above passes a 99% interval
+# often enough that it cannot tell 95% from 99%. Here the bootstrap gap
+# interval on a large round robin is held against the Wald interval from
+# the Fisher information of a fit written out with scipy.
+# --------------------------------------------------------------------------
+
+def _wald_gaps(data, names, confidence=0.95):
+    """Gaps and Wald intervals for every pair, from a direct fit."""
+    index = {m: k for k, m in enumerate(names)}
+    a = data["model_a"].map(index).to_numpy()
+    b = data["model_b"].map(index).to_numpy()
+    a_won = (data["winner"] == data["model_a"]).to_numpy(dtype=float)
+
+    def nll(free):
+        theta = np.r_[0.0, free]
+        z = theta[a] - theta[b]
+        return float(np.sum(np.logaddexp(0.0, -z) * a_won
+                            + np.logaddexp(0.0, z) * (1 - a_won)))
+
+    fit = minimize(nll, np.zeros(len(names) - 1), method="BFGS",
+                   options={"gtol": 1e-10})
+    theta = np.r_[0.0, fit.x]
+    p = 1.0 / (1.0 + np.exp(-(theta[a] - theta[b])))
+    information = np.zeros((len(names), len(names)))
+    for i, j, w in zip(a, b, p * (1 - p)):
+        information[i, i] += w
+        information[j, j] += w
+        information[i, j] -= w
+        information[j, i] -= w
+    covariance = np.linalg.pinv(information)
+    z = stats.norm.ppf(0.5 + confidence / 2)
+    out = {}
+    for i, hi in enumerate(names):
+        for j, lo in enumerate(names):
+            if i == j:
+                continue
+            gap = theta[i] - theta[j]
+            se = math.sqrt(covariance[i, i] + covariance[j, j]
+                           - 2 * covariance[i, j])
+            out[(hi, lo)] = (gap, gap - z * se, gap + z * se, se)
+    return out
+
+
+def test_gap_intervals_match_the_wald_interval_on_a_large_round_robin():
+    """4,000 resamples of 3,000 comparisons. The tolerance is a quarter of
+    the Wald standard error. The Monte Carlo error of a 2.5% percentile
+    from 4,000 draws is about 0.04 standard errors, and the two methods
+    differ by less than that on this much data. A 99% interval sits 0.62
+    standard errors outside each Wald bound and a 90% one 0.32 inside, so
+    either fails here."""
+    truth = {"a": 0.0, "b": 0.3, "c": 0.6, "d": 1.0}
+    data = simulate(truth, n_per_pair=500, seed=23)
+    r = bradley_terry(data, n_boot=4000, seed=29, resample="comparisons")
+    reference = _wald_gaps(data, list(truth))
+    for row in r.pairs.itertuples(index=False):
+        gap, low, high, se = reference[(row.model_a, row.model_b)]
+        assert row.difference == pytest.approx(gap, abs=1e-6)
+        assert row.ci_low == pytest.approx(low, abs=0.25 * se)
+        assert row.ci_high == pytest.approx(high, abs=0.25 * se)
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. A required column given twice is refused, and messages print plain
+# values (INP-10, INP-19)
+#
+# A second 'winner' column raised "AttributeError: 'DataFrame' object has
+# no attribute 'dtype'". Ids and names read out of a frame are numpy
+# scalars, and the messages printed them as numpy reprs, such as "item
+# np.int64(0) names 'b', which is neither np.str_('B') nor np.str_('C')".
+# --------------------------------------------------------------------------
+
+def _three_comparisons():
+    return pd.DataFrame({
+        "item_id": ["q1", "q2", "q3"],
+        "model_a": ["x", "y", "x"],
+        "model_b": ["y", "x", "y"],
+        "winner": ["x", "x", "y"],
+    })
+
+
+@pytest.mark.parametrize("column", ["model_a", "winner"])
+def test_a_required_column_given_twice_is_refused(column):
+    frame = _three_comparisons()
+    frame.insert(4, "extra", frame[column])
+    frame.columns = [*frame.columns[:4], column]
+    with pytest.raises(ValueError) as refused:
+        bradley_terry(frame, n_boot=0)
+    assert str(refused.value) == (
+        f"comparisons has 2 columns named {column!r}. Each required column "
+        f"must appear once, since nothing here can tell which copy to read. "
+        f"Drop or rename the extra one"
+    )
+
+
+def _numpy_frame(**columns):
+    """A frame whose object columns hold numpy scalars, as a frame built
+    from numpy values or read back from one does."""
+    return pd.DataFrame({
+        name: pd.Series(list(values), dtype=object)
+        for name, values in columns.items()
+    })
+
+
+def test_a_winner_not_on_offer_prints_plain_values():
+    frame = _numpy_frame(
+        item_id=np.array([0, 1]), model_a=np.array(["B", "A"]),
+        model_b=np.array(["C", "B"]), winner=np.array(["b", "A"]),
+    )
+    with pytest.raises(ValueError) as refused:
+        bradley_terry(frame, n_boot=0)
+    assert str(refused.value) == (
+        "comparisons has a winner that was not on offer: item 0 names 'b', "
+        "which is neither 'B' nor 'C'. Use 'tie' or leave it empty to record "
+        "a tie."
+    )
+
+
+def test_a_winner_not_on_offer_quotes_long_names_briefly():
+    """A column of whole answers passed as model names put three answers of
+    3,028 characters into the refusal. Each is cut to 40 characters, the
+    last three of them dots, as the judge refusals cut them, and so is a
+    long item id."""
+    names = [f"Answer {i} from the ward log. " + "more text " * 300
+             for i in range(3)]
+    item = "Item from the ward log. " + "more text " * 300
+    comparisons = pd.DataFrame([
+        {"item_id": item, "model_a": names[0], "model_b": names[1],
+         "winner": names[2]},
+    ])
+    with pytest.raises(ValueError) as refused:
+        bradley_terry(comparisons, n_boot=0)
+    message = str(refused.value)
+    assert message == (
+        "comparisons has a winner that was not on offer: item 'Item from the "
+        "ward log. more text mor...' names 'Answer 2 from the ward log. "
+        "more text...', which is neither 'Answer 0 from the ward log. more "
+        "text...' nor 'Answer 1 from the ward log. more text...'. Use 'tie' "
+        "or leave it empty to record a tie."
+    )
+    assert len(message) < 300
+
+
+def test_a_winner_that_reads_like_a_model_once_cut_is_told_apart():
+    """Three names share their first 51 characters, so cut to 40 all three
+    read 'gpt-like-model-2024-08-06, long syste...'. They differ at index
+    51, 17 past which is inside what the cut left out, so each is shown on
+    from index 37, where its cut ended. That shows each name whole."""
+    names = [f"gpt-like-model-2024-08-06, long system prompt, run {k}"
+             for k in (1, 2, 3)]
+    assert len(names[0]) == 52
+    comparisons = pd.DataFrame([
+        {"item_id": "q0", "model_a": names[0], "model_b": names[1],
+         "winner": names[2]},
+    ])
+    with pytest.raises(ValueError) as refused:
+        bradley_terry(comparisons, n_boot=0)
+    assert str(refused.value) == (
+        f"comparisons has a winner that was not on offer: item 'q0' names "
+        f"{names[2]!r}, which is neither {names[0]!r} nor {names[1]!r}. Use "
+        f"'tie' or leave it empty to record a tie."
+    )
+
+
+def test_long_names_that_part_deep_inside_are_shown_where_they_part():
+    """Names of 3,026 characters. The winner is model_a with the space at
+    index 1,500 changed to X. Each of the two is shown as its first 37
+    characters, dots, 37 characters from index 1,483, which is 17 before
+    the change, and dots. model_b reads differently once cut, so it is cut
+    as usual."""
+    base = "Answer from the ward log. " + "more text " * 300
+    assert (len(base), base[1500]) == (3026, " ")
+    winner = base[:1500] + "X" + base[1501:]
+    other = "Another answer entirely. " + "more text " * 300
+    comparisons = pd.DataFrame([
+        {"item_id": "q0", "model_a": base, "model_b": other,
+         "winner": winner},
+    ])
+    with pytest.raises(ValueError) as refused:
+        bradley_terry(comparisons, n_boot=0)
+
+    def shown(text):
+        return text[:37] + "..." + text[1483:1520] + "..."
+
+    message = str(refused.value)
+    assert message == (
+        f"comparisons has a winner that was not on offer: item 'q0' names "
+        f"{shown(winner)!r}, which is neither {shown(base)!r} nor "
+        f"{other[:37] + '...'!r}. Use 'tie' or leave it empty to record a "
+        f"tie."
+    )
+    assert "X" in shown(winner) and shown(winner) != shown(base)
+    assert len(message) < 400
+
+
+def test_a_model_against_itself_quotes_a_long_item_and_name_briefly():
+    """A prompt's whole text used as its item id, and an answer passed as a
+    model name, are each cut to 40 characters in this refusal too."""
+    item = "Item from the ward log. " + "more text " * 300
+    name = "Answer 0 from the ward log. " + "more text " * 300
+    comparisons = pd.DataFrame([
+        {"item_id": item, "model_a": name, "model_b": name, "winner": name},
+    ])
+    with pytest.raises(ValueError) as refused:
+        bradley_terry(comparisons, n_boot=0)
+    assert str(refused.value) == (
+        "comparisons pits a model against itself on item 'Item from the ward "
+        "log. more text mor...', where both sides are 'Answer 0 from the ward "
+        "log. more text...'. There is no rating to learn from that."
+    )
+
+
+def test_a_long_name_cut_at_the_end_of_a_sentence_gets_no_fourth_dot():
+    """Model names that are tuples of 100 numbers are cut to 37 characters
+    and three dots. Where a cut name ends a sentence, the dots end it, so
+    no run of four dots is printed."""
+    a, b, w = tuple(range(100)), tuple(range(1, 101)), tuple(range(2, 102))
+    offer = pd.DataFrame([
+        {"item_id": "q0", "model_a": a, "model_b": b, "winner": w},
+    ])
+    with pytest.raises(ValueError) as refused:
+        bradley_terry(offer, n_boot=0)
+    message = str(refused.value)
+    assert "...." not in message
+    assert message == (
+        "comparisons has a winner that was not on offer: item 'q0' names "
+        "(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, ..., which is neither "
+        "(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11... nor "
+        "(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1... Use 'tie' or leave it "
+        "empty to record a tie."
+    )
+
+    itself = pd.DataFrame([
+        {"item_id": "q0", "model_a": a, "model_b": a, "winner": a},
+    ])
+    with pytest.raises(ValueError) as refused:
+        bradley_terry(itself, n_boot=0)
+    message = str(refused.value)
+    assert "...." not in message
+    assert message == (
+        "comparisons pits a model against itself on item 'q0', where both "
+        "sides are (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11... There is no "
+        "rating to learn from that."
+    )
+
+
+def test_a_model_against_itself_prints_plain_values():
+    frame = _numpy_frame(
+        item_id=np.array([3, 4]), model_a=np.array(["A", "B"]),
+        model_b=np.array(["A", "A"]), winner=np.array(["A", "A"]),
+    )
+    with pytest.raises(ValueError) as refused:
+        bradley_terry(frame, n_boot=0)
+    assert str(refused.value) == (
+        "comparisons pits a model against itself on item 3, where both sides "
+        "are 'A'. There is no rating to learn from that."
+    )
+
+
+def test_mixed_model_names_print_plain_values():
+    frame = _numpy_frame(
+        item_id=np.array(["q1", "q2"]), model_a=["A", np.int64(1)],
+        model_b=["B", np.int64(2)], winner=["A", np.int64(1)],
+    )
+    with pytest.raises(ValueError) as refused:
+        bradley_terry(frame, n_boot=0)
+    assert str(refused.value).startswith(
+        "model names must all be text or all be numbers, got text such as "
+        "'A' and number such as 1."
+    )
+
+
+def test_comparisons_on_one_item_print_a_plain_item_id():
+    frame = _three_comparisons().assign(item_id=np.int64(5))
+    with pytest.raises(ValueError) as refused:
+        bradley_terry(frame, n_boot=20, seed=0)
+    assert str(refused.value).startswith(
+        "every comparison was made on one item, 5. The bootstrap resamples "
+        "whole items"
+    )
+
+
+def test_a_missing_item_id_prints_plain_model_names():
+    frame = _numpy_frame(
+        item_id=["q1", None, "q3"], model_a=np.array(["x", "y", "x"]),
+        model_b=np.array(["y", "x", "y"]), winner=np.array(["x", "x", "y"]),
+    )
+    with pytest.raises(ValueError) as refused:
+        bradley_terry(frame, n_boot=20, seed=0)
+    assert str(refused.value).startswith(
+        "item_id is missing on 1 of 3 comparisons, the one between 'y' and "
+        "'x'. "
+    )
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. The fit reaches the maximum on lopsided boards, and one resample it
+# cannot solve does not end the call
+#
+# The full Newton step overshot on boards like these. The weights underflowed
+# to zero and numpy raised "LinAlgError: Singular matrix", so the caller lost
+# the ratings as well as the intervals.
+# --------------------------------------------------------------------------
+
+# Five models and 406 comparisons, with a finite maximum. Some resamples of
+# it overshot. The full data did not.
+LOPSIDED_FIVE = [
+    [0, 1, 0, 0, 2],
+    [0, 0, 2, 100, 0],
+    [100, 100, 0, 0, 0],
+    [0, 0, 0, 0, 1],
+    [100, 0, 0, 0, 0],
+]
+
+# Boards where the fit on the full data overshot, found by drawing random
+# boards with counts of 0, 1 and one larger number.
+OVERSHOT_BOARDS = {
+    "six-models-156": [
+        [0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 0, 30], [30, 30, 0, 1, 0, 1],
+        [0, 0, 0, 0, 30, 0], [1, 0, 1, 0, 0, 0], [0, 0, 1, 30, 0, 0],
+    ],
+    "six-models-186": [
+        [0, 0, 30, 30, 1, 30], [1, 0, 0, 0, 1, 0], [0, 0, 0, 30, 0, 1],
+        [0, 30, 0, 0, 0, 0], [0, 1, 0, 0, 0, 30], [0, 0, 0, 0, 1, 0],
+    ],
+    "six-models-254": [
+        [0, 1, 0, 50, 0, 0], [0, 0, 0, 1, 0, 0], [0, 50, 0, 0, 50, 0],
+        [0, 1, 1, 0, 0, 0], [0, 0, 0, 0, 0, 50], [50, 0, 0, 0, 0, 0],
+    ],
+}
+
+
+def worst_score_residual(credit, rating):
+    """The largest miss on the score equations, written without cancellation.
+
+    Each pair adds the losses times the chance of a win, less the wins times
+    the chance of a loss, so a pair at odds of a million to one is not lost
+    against its own count.
+    """
+    gap = rating[:, None] - rating[None, :]
+    win = 1.0 / (1.0 + np.exp(-gap))
+    loss = 1.0 / (1.0 + np.exp(gap))
+    return float(np.abs((credit.T * win - credit * loss).sum(axis=1)).max())
+
+
+@pytest.mark.parametrize("name", list(OVERSHOT_BOARDS))
+def test_a_lopsided_board_with_a_maximum_reaches_it(name):
+    credit = np.array(OVERSHOT_BOARDS[name], dtype=float)
+    assert strongly_connected(credit)
+    names = list("ABCDEF")
+    r = bradley_terry(from_matrix(credit, names), n_boot=0, reference="A")
+    assert r.converged is True
+    rating = np.array([ratings_dict(r)[m] for m in names])
+    assert rating == pytest.approx(direct_refit(credit, 0), abs=1e-6)
+    assert worst_score_residual(credit, rating) < 1e-9
+
+
+def test_a_resample_that_overshoots_does_not_end_the_call():
+    """20 of 20 seeds raised at the default number of resamples. Which
+    resamples have a maximum is counted here by a traversal of who beat
+    whom, with no fitting."""
+    credit = np.array(LOPSIDED_FIVE, dtype=float)
+    data = from_matrix(credit, list("ABCDE"))
+    n = len(data)
+    assert n == 406
+    r = bradley_terry(data, n_boot=200, seed=0)
+    assert r.converged is True
+    rating = np.array([ratings_dict(r)[m] for m in "ABCDE"])
+    assert rating - rating[0] == pytest.approx(direct_refit(credit, 0), abs=1e-6)
+
+    a = data["model_a"].map("ABCDE".index).to_numpy()
+    b = data["model_b"].map("ABCDE".index).to_numpy()
+    draws = np.random.default_rng(0).integers(0, n, size=(200, n))
+    has_maximum = 0
+    for rows in draws:
+        tallied = np.zeros((5, 5))
+        np.add.at(tallied, (a[rows], b[rows]), 1.0)
+        has_maximum += strongly_connected(tallied)
+    assert 0 < has_maximum < 200
+    assert r.n_boot_usable + r.n_boot_unconverged == has_maximum
+    # Every one of them has a maximum, and the fit finds it.
+    assert r.n_boot_unconverged == 0
+    assert "came back undefined" in r.summary()
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_the_default_call_returns_on_the_lopsided_board(seed):
+    r = bradley_terry(from_matrix(LOPSIDED_FIVE, list("ABCDE")), seed=seed)
+    assert r.has_fit
+    assert np.isfinite(r.ratings["rating"]).all()
+
+
+def test_a_matrix_that_cannot_be_solved_is_flagged_and_the_rest_are_fitted():
+    """A model that never lost has no maximum, so its rating climbs until
+    the weights vanish and the linear system has no solution. The bootstrap
+    screens those out. If one gets through, it alone is flagged."""
+    sweep = np.array([[0.0, 5.0], [0.0, 0.0]])
+    easy = np.array([[0.0, 3.0], [1.0, 0.0]])
+    rating, ok = pairwise._fit(np.stack([easy, sweep, easy]))
+    assert ok.tolist() == [True, False, True]
+    for k in (0, 2):
+        assert rating[k][0] - rating[k][1] == pytest.approx(math.log(3), abs=1e-12)
+
+
+def test_the_newton_step_is_missing_only_where_the_system_is_singular():
+    rng = np.random.default_rng(0)
+    half = rng.normal(size=(4, 3, 3))
+    systems = half @ np.transpose(half, (0, 2, 1)) + np.eye(3)
+    systems[2] = 0.0
+    sides = rng.normal(size=(4, 3))
+    steps = pairwise._newton_steps(systems, sides)
+    assert np.isnan(steps[2]).all()
+    for k in (0, 1, 3):
+        assert steps[k] == pytest.approx(np.linalg.inv(systems[k]) @ sides[k])
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_random_lopsided_boards_all_reach_their_maximum(seed):
+    """Random boards with counts of 0, 1 and one larger number, kept when
+    every model reaches every other through wins, which is when a maximum
+    exists. scipy does the keeping. Every fit has to converge, and the score
+    equations say whether it is at the maximum."""
+    rng = np.random.default_rng(seed)
+    size = int(rng.integers(3, 8))
+    big = float(rng.choice([5, 15, 30, 50]))
+    there = rng.random((3000, size, size)) < 0.4
+    large = rng.random((3000, size, size)) < 0.5
+    boards = np.where(there, np.where(large, big, 1.0), 0.0)
+    boards[:, np.arange(size), np.arange(size)] = 0.0
+    boards = np.array([
+        c for c in boards
+        if connected_components(c > 0, directed=True, connection="strong")[0] == 1
+    ])
+    assert len(boards) > 50
+    rating, ok = pairwise._fit(boards)
+    assert ok.all()
+    assert max(worst_score_residual(c, r) for c, r in zip(boards, rating)) < 1e-9
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. A gap that is zero up to rounding is zero
+#
+# On a balanced board many resamples tie two models exactly. The solver
+# returned the tie as a gap of a few 1e-17, and a pair whose lower bound was
+# 5.6e-17 was called separable.
+# --------------------------------------------------------------------------
+
+def balanced_board(n_items, seed, names="abcd"):
+    """Every pair judged once on every item, by a fair coin."""
+    rng = np.random.default_rng(seed)
+    rows = [
+        (f"p{k}", names[i], names[j], names[i] if rng.random() < 0.5 else names[j])
+        for k in range(n_items)
+        for i in range(len(names)) for j in range(i + 1, len(names))
+    ]
+    return pd.DataFrame(rows, columns=["item_id", "model_a", "model_b", "winner"])
+
+
+def wins_per_resample(data, n_boot, seed, names="abcd"):
+    """Whole wins of each model in each resample, and which resamples have a
+    maximum. Counting only. No fit."""
+    items = first_appearance_order(data)
+    size = len(names)
+    beat = np.zeros((len(items), size, size), dtype=int)
+    for item, a, b, w in data.itertuples(index=False):
+        loser = b if w == a else a
+        beat[items.index(item), names.index(w), names.index(loser)] += 1
+    draws = np.random.default_rng(seed).integers(
+        0, len(items), size=(n_boot, len(items))
+    )
+    tallied = beat[draws].sum(axis=1)
+    usable = np.array([
+        connected_components(t > 0, directed=True, connection="strong")[0] == 1
+        for t in tallied
+    ])
+    return tallied.sum(axis=2)[usable]
+
+
+def test_a_tied_resample_counts_as_a_gap_of_zero():
+    """On a board where every pair meets equally often, the model with more
+    wins has the higher rating and two models with equal wins tie. So the
+    sign of a bound follows from whole numbers. With 201 usable resamples
+    the 2.5% and 97.5% points are the 6th smallest and largest gaps, with no
+    interpolation."""
+    names = "abcd"
+    zero_bounds = 0
+    for seed in range(60):
+        data = balanced_board(12, seed)
+        wins = wins_per_resample(data, 201, seed)
+        r = bradley_terry(data, n_boot=201, seed=seed)
+        assert r.n_boot_usable == len(wins)
+        if len(wins) != 201:
+            continue
+        elo = to_elo(r)
+        for table in (r.pairs, elo.pairs):
+            for row in table.itertuples(index=False):
+                ahead = np.sort(
+                    wins[:, names.index(row.model_a)]
+                    - wins[:, names.index(row.model_b)]
+                )
+                low, high = ahead[5], ahead[-6]
+                assert np.sign(row.ci_low) == np.sign(low)
+                assert np.sign(row.ci_high) == np.sign(high)
+                assert row.separable == (low > 0 or high < 0)
+                zero_bounds += (low == 0) + (high == 0)
+    # The case has to come up, or this checks nothing about ties.
+    assert zero_bounds > 20
+
+
+def test_models_level_on_wins_have_a_gap_of_zero():
+    """Eight prompts, three models, every pair once a prompt. a and b win
+    nine each and c wins six, so a and b have the same rating by symmetry of
+    the score equations."""
+    rows = (
+        [("a", "b", "a")] * 4 + [("a", "b", "b")] * 4
+        + [("a", "c", "a")] * 5 + [("a", "c", "c")] * 3
+        + [("b", "c", "b")] * 5 + [("b", "c", "c")] * 3
+    )
+    data = frame(rows)
+    for r in (bradley_terry(data, n_boot=0), to_elo(bradley_terry(data, n_boot=0))):
+        row = r.pairs[r.pairs["difference"] == 0.0]
+        assert set(row[["model_a", "model_b"]].iloc[0]) == {"a", "b"}
+        assert row["p_a_beats_b"].tolist() == [0.5]
+
+
+def test_a_gap_above_the_fit_tolerance_is_kept():
+    """Only rounding is read as zero. Two models at 500,001 wins to 500,000
+    are 2e-6 apart."""
+    credit = np.array([[0.0, 500_001.0], [500_000.0, 0.0]])
+    rating, ok = pairwise._fit(credit[None])
+    pairs = pairwise._pairs(
+        rating[0], np.repeat(rating, 50, axis=0), credit + credit.T,
+        ["a", "b"], 0.95,
+    )
+    expected = math.log(500_001 / 500_000)
+    row = pairs.iloc[0]
+    assert row["difference"] == pytest.approx(expected, rel=1e-6)
+    assert row["ci_low"] == pytest.approx(expected, rel=1e-6)
+    assert bool(row["separable"]) is True
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. An interval needs enough items with a decisive result
+#
+# Four wins, no losses and six ties read "Every pair is ordered by this
+# data", where the sign test gives p = 0.125 and compare_paired refuses the
+# same record. Four equal models on two prompts were ordered on 42% of pairs.
+# --------------------------------------------------------------------------
+
+def record(wins, losses, ties):
+    return frame(
+        [("a", "b", "a")] * wins + [("a", "b", "b")] * losses
+        + [("a", "b", "tie")] * ties
+    )
+
+
+def least_decisive(confidence):
+    """The fewest decisive items at which an exact sign test can reject,
+    found by running the test."""
+    m = 1
+    while stats.binomtest(m, m).pvalue >= round(1 - confidence, 10):
+        m += 1
+    return m
+
+
+def assert_no_interval(r):
+    assert r.has_fit
+    assert not r.has_interval
+    for column in ("ci_low", "ci_high"):
+        assert r.ratings[column].isna().all()
+        assert r.pairs[column].isna().all()
+    assert not r.pairs["separable"].any()
+    assert r.n_separable == 0
+    assert r.separable_pairs.empty
+    assert "separable at" not in r.summary()
+    assert "Every pair is ordered" not in r.summary()
+
+
+@pytest.mark.parametrize("wins", [3, 4, 5])
+def test_a_record_with_few_decisive_games_orders_nothing(wins):
+    data = record(wins, 0, 10 - wins)
+    r = bradley_terry(data, seed=0)
+    assert_no_interval(r)
+    # The ratings are still there. Each tie is half a win.
+    won = wins + (10 - wins) / 2
+    assert abs(r.pairs["difference"].iloc[0]) == pytest.approx(
+        math.log(won / (10 - won)), abs=1e-9
+    )
+    assert (r.n_resampled, r.n_decisive, r.n_decisive_needed) == (10, wins, 6)
+    assert r.n_boot == 1000
+    assert r.n_boot_usable == 0
+    text = r.summary()
+    assert f"There is no interval. {wins} of the 10 items" in text
+    assert "needs at least 6" in text
+    assert "Compare the models on more items." in text
+    elo = to_elo(r)
+    assert_no_interval(elo)
+    assert "needs at least 6" in elo.summary()
+
+
+@pytest.mark.parametrize("confidence", [0.90, 0.95, 0.99])
+def test_the_minimum_is_the_one_the_sign_test_has(confidence):
+    need = least_decisive(confidence)
+    assert need == {0.90: 5, 0.95: 6, 0.99: 8}[confidence]
+    short = bradley_terry(
+        record(need - 1, 0, 8), confidence=confidence, seed=0
+    )
+    assert_no_interval(short)
+    assert f"needs at least {need}." in short.summary()
+    enough = bradley_terry(record(need, 0, 8), confidence=confidence, seed=0)
+    assert enough.has_interval
+    assert enough.n_separable == 1
+
+
+@pytest.mark.parametrize("confidence", [0.90, 0.95, 0.99])
+def test_two_models_are_refused_exactly_where_compare_paired_refuses(confidence):
+    """One judgement an item is a paired comparison of 1, 0.5 and 0."""
+    for wins in range(2, 10):
+        for losses in range(0, 3):
+            data = record(wins, losses, 8)
+            a = [1.0] * wins + [0.0] * losses + [0.5] * 8
+            b = [0.0] * wins + [1.0] * losses + [0.5] * 8
+            try:
+                evalaudit.compare_paired(
+                    a, b, confidence=confidence, seed=0, method="bootstrap"
+                )
+                allowed = True
+            except evalaudit.InsufficientDataError:
+                allowed = False
+            r = bradley_terry(data, confidence=confidence, seed=0)
+            assert r.has_interval == allowed, (wins, losses)
+
+
+@pytest.mark.parametrize("n_items, allowed", [(2, False), (5, False), (6, True)])
+def test_five_judgements_an_item_do_not_stand_in_for_items(n_items, allowed):
+    """Four models, every pair judged five times on each prompt. Five is an
+    odd number, so every prompt has a decisive result for some model."""
+    rng = np.random.default_rng(4)
+    names = "abcd"
+    rows = [
+        (f"p{k}", names[i], names[j], names[i] if rng.random() < 0.5 else names[j])
+        for k in range(n_items) for i in range(4) for j in range(i + 1, 4)
+        for _ in range(5)
+    ]
+    data = pd.DataFrame(rows, columns=["item_id", "model_a", "model_b", "winner"])
+    r = bradley_terry(data, n_boot=400, seed=0)
+    assert r.has_interval == allowed
+    assert r.n_resampled == n_items
+    if not allowed:
+        assert_no_interval(r)
+        assert f"{n_items} of the {n_items} items" in r.summary()
+
+
+def test_an_item_whose_results_cancel_is_not_decisive():
+    """Four prompts go to a twice. On the other twenty each model wins once,
+    which is the same credit as two ties. The record is 4, 0 and 20, judged
+    twice."""
+    rows = []
+    for k in range(24):
+        second = "a" if k < 4 else "b"
+        rows += [(f"p{k}", "a", "b", "a"), (f"p{k}", "a", "b", second)]
+    data = pd.DataFrame(rows, columns=["item_id", "model_a", "model_b", "winner"])
+    r = bradley_terry(data, seed=0)
+    assert (r.n_resampled, r.n_decisive) == (24, 4)
+    assert_no_interval(r)
+
+
+def test_a_cycle_on_one_item_is_not_decisive():
+    """Every model wins one and loses one on each prompt, so no prompt says
+    which is stronger."""
+    cycle = [("a", "b", "a"), ("b", "c", "b"), ("a", "c", "c")]
+    data = pd.DataFrame(
+        [(f"p{k}", *row) for k in range(30) for row in cycle],
+        columns=["item_id", "model_a", "model_b", "winner"],
+    )
+    r = bradley_terry(data, seed=0)
+    assert r.n_decisive == 0
+    assert_no_interval(r)
+    assert "None of the 30 items" in r.summary()
+
+
+def test_dropped_ties_are_not_items():
+    """With ties dropped, an item that held only a tie is gone before
+    anything is resampled."""
+    r = bradley_terry(record(4, 1, 9), ties="drop", seed=0)
+    assert (r.n_resampled, r.n_decisive) == (5, 5)
+    assert_no_interval(r)
+    assert "5 of the 5 items" in r.summary()
+
+
+def test_resampling_comparisons_counts_decisive_comparisons():
+    """The unit drawn is then one comparison, so the minimum is read on
+    comparisons. Two prompts with many judgements still get an interval that
+    way, since the caller asked to treat them as independent."""
+    short = bradley_terry(record(4, 0, 6), seed=0, resample="comparisons")
+    assert_no_interval(short)
+    assert "4 of the 10 comparisons" in short.summary()
+    assert "Add more comparisons." in short.summary()
+
+    two_prompts = baseball()
+    two_prompts["item_id"] = [k % 2 for k in range(len(two_prompts))]
+    assert_no_interval(bradley_terry(two_prompts, n_boot=200, seed=0))
+    single = bradley_terry(
+        two_prompts, n_boot=200, seed=0, resample="comparisons"
+    )
+    assert single.has_interval
+    assert single.n_resampled == single.n_decisive == 273
+
+
+def test_asking_for_no_resamples_reads_as_that_and_counts_nothing():
+    r = bradley_terry(record(4, 0, 6), n_boot=0)
+    assert "No interval was requested" in r.summary()
+    assert "needs at least" not in r.summary()
+    assert (r.n_resampled, r.n_decisive, r.n_decisive_needed) == (None,) * 3
+
+
+def test_the_summary_gives_the_number_of_items_resampled():
+    grouped = spread_over_items(baseball(), 26)
+    r = bradley_terry(grouped, n_boot=300, seed=0)
+    assert r.has_interval
+    sentence = (
+        " The intervals resample the 26 items, so 26 is the sample size "
+        "behind them."
+    )
+    assert sentence in r.summary()
+    assert sentence in to_elo(r).summary()
+    one_each = bradley_terry(
+        baseball(), n_boot=300, seed=0, resample="comparisons"
+    )
+    assert (
+        " The intervals resample the 273 comparisons one at a time, so 273 "
+        "is the sample size behind them."
+    ) in one_each.summary()
+    # Over shared items the warning already gives both counts.
+    shared = bradley_terry(
+        grouped, n_boot=300, seed=0, resample="comparisons"
+    ).summary()
+    assert "is the sample size behind them" not in shared
+    assert "these 273 comparisons share 26 items" in shared
+
+
+def test_the_docstrings_give_the_minimum_and_the_measured_rates():
+    for doc in (bradley_terry.__doc__, BTResult.__doc__):
+        text = " ".join(doc.split())
+        assert "6 at 95%" in text
+        assert "decisive result" in text
+    text = " ".join(bradley_terry.__doc__.split())
+    for n_items in (6, 8, 12, 20, 40):
+        assert f"{n_items} items" in text
+    assert "examples/pairwise_few_items_study.py" in text
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. Item ids that mix 7 and '7' are refused
+#
+# Two files for the same 60 prompts, one read with whole-number ids and one
+# with text ids, counted as 120 prompts. The intervals came out too narrow
+# and a pair that did not separate did.
+# --------------------------------------------------------------------------
+
+def two_files(first_ids, second_ids):
+    winner = np.where(np.arange(60) < 36, "a", "b")
+    parts = [
+        pd.DataFrame({
+            "item_id": pd.Series(list(ids), dtype=object), "model_a": "a",
+            "model_b": "b", "winner": winner,
+        })
+        for ids in (first_ids, second_ids)
+    ]
+    return pd.concat(parts, ignore_index=True)
+
+
+@pytest.mark.parametrize("kwargs", [
+    dict(seed=0), dict(n_boot=0),
+    dict(seed=0, resample="comparisons"),
+], ids=["items", "no-resamples", "comparisons"])
+def test_item_ids_that_mix_text_and_numbers_are_refused(kwargs):
+    data = two_files(range(60), [str(k) for k in range(60)])
+    with pytest.raises(ValueError) as refused:
+        bradley_terry(data, **kwargs)
+    assert str(refused.value) == (
+        "item_id must not mix strings with other types, got '0' (str) and 0 "
+        "(int). Convert the column to one type, so that the same id cannot "
+        "end up as two different ones."
+    )
+
+
+def test_item_ids_of_one_type_still_run():
+    ints = bradley_terry(two_files(range(60), range(60)), seed=0)
+    text = bradley_terry(
+        two_files(*[[str(k) for k in range(60)]] * 2), seed=0
+    )
+    mixed_numbers = bradley_terry(
+        two_files(range(60), np.arange(60, dtype=float)), seed=0
+    )
+    for r in (ints, text, mixed_numbers):
+        assert r.n_items == 60
+        assert r.n_resampled == 60
+        assert not r.pairs["separable"].any()
+
+
+def test_a_missing_item_id_is_not_a_second_type():
+    """A missing id is no type at all. Resampling comparisons allows one."""
+    data = baseball().astype({"item_id": object})
+    data.loc[[3, 7], "item_id"] = [None, float("nan")]
+    r = bradley_terry(data, n_boot=200, seed=0, resample="comparisons")
+    assert r.n_missing_item_ids == 2

@@ -1,9 +1,9 @@
-"""A result that does not clear its threshold, and how every module says so.
+"""A result that does not clear its threshold, and how the modules say so.
 
 A test that fails to clear its threshold has failed to establish something.
-It has not established the opposite. Every summary that describes such a
-result says what was not shown, in the same two sentences whichever module
-wrote it:
+It has not established the opposite. The summaries from compare_paired,
+position_bias, length_bias, rater_agreement and judge_validation that
+describe such a result say what was not shown in the same two sentences:
 
     "... so the data cannot show that X. That does not mean Y."
 
@@ -12,6 +12,13 @@ reader from turning that into a finding that nothing is there. Wording that
 did the turning is listed in RETIRED and must not come back. "The flips split
 evenly" was printed at 7 flips of 9, and "the judge does not depart from the
 humans" beside an interval running both ways.
+
+bradley_terry words the first sentence differently. For pairs whose gap
+interval includes zero it says "this data does not establish an order for
+those pairs in either direction", then "That does not mean the models are
+level." It keeps the second sentence and the retired phrases stay out, and
+its own test below pins both sentences. scores and power give no verdict
+against a threshold, so they have nothing here to check.
 
 Each builder is guarded, so a fixture that drifts into significance fails
 here rather than making the rule vacuous.
@@ -22,6 +29,7 @@ import pandas as pd
 import pytest
 
 from evalaudit import (
+    bradley_terry,
     compare_paired,
     judge_validation,
     length_bias,
@@ -186,6 +194,41 @@ def test_seven_flips_of_nine_are_not_called_an_even_split():
         "the judge is free of position bias. Inconsistency is its own "
         "problem and does not become position bias without a direction."
     ) in text
+
+
+def a_board_with_one_pair_unordered():
+    """Three models, one of them well ahead. The two behind are close."""
+    rng = np.random.default_rng(0)
+    strength = {"a": 1.0, "b": 0.0, "c": -0.1}
+    models = list(strength)
+    rows = []
+    for i, first in enumerate(models):
+        for second in models[i + 1:]:
+            p = 1 / (1 + np.exp(-(strength[first] - strength[second])))
+            for _ in range(40):
+                rows.append((first, second, first if rng.random() < p else second))
+    frame = pd.DataFrame(rows, columns=["model_a", "model_b", "winner"])
+    frame["item_id"] = [f"q{i}" for i in range(len(rows))]
+    r = bradley_terry(frame, n_boot=500, seed=0)
+    assert (r.n_separable, r.n_pairs) == (2, 3)
+    return r
+
+
+def test_pairwise_says_what_was_not_shown_in_its_own_words():
+    """bradley_terry keeps the second sentence and words the first its own way.
+
+    It says the data does not establish an order, and never that the models
+    are level.
+    """
+    text = a_board_with_one_pair_unordered().summary()
+    assert (
+        " For the other 1 pair the interval includes zero, so this data does "
+        "not establish an order for that pair in either direction. That does "
+        "not mean the models are level."
+    ) in text
+    assert NOT_THE_OPPOSITE in text
+    for phrase in RETIRED:
+        assert phrase not in text
 
 
 def test_length_says_what_was_not_shown_in_both_fits():

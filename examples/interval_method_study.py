@@ -23,12 +23,18 @@ reporting less than the data support. The score interval stays between
 0.9423 and 0.9555 across all eight settings, closest to nominal from both
 sides, and it brings two properties the others do not have.
 
-First, it is McNemar's test inverted. At a difference of zero the score
-statistic is exactly (b - c) / sqrt(b + c), McNemar's own statistic without
-the continuity correction, which the third table below confirms to the last
-digit. So the interval clears zero when the test rejects, and the two
-numbers in the summary line cannot contradict each other. Wald and Newcombe
-are separate constructions that happen to land nearby.
+First, it is the uncorrected McNemar test inverted. At a difference of
+zero the score statistic is exactly (b - c) / sqrt(b + c), McNemar's own
+statistic without the continuity correction, which the third table below
+confirms to the last digit. So the interval clears zero exactly when that
+uncorrected test rejects. The p-value the package reports is a different
+test. It is the exact binomial below 25 discordant pairs and the
+continuity-corrected chi-square from 25, and both are more conservative,
+so the two can still disagree near zero. Over all 5,150 splits of 1 to 100
+discordant pairs the 95% interval cleared zero with p at 0.05 or more on
+100 of them, and summary() says so when that happens. The reverse did not
+occur. Wald and Newcombe are separate constructions that happen to land
+nearby.
 
 Second, look at the last table. When the two systems agree on every item,
 Wald and plain Newcombe return a single point, which reads as proof that

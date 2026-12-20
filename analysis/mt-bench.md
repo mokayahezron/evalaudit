@@ -1,15 +1,15 @@
 # What MT-Bench establishes, and what it does not
 
-MT-Bench is one of the most cited human evaluation datasets in the field. The
-human judgements are public, the GPT-4 judgements sit beside them, and anyone
-can download both. I ran two standard checks over them, a Bradley-Terry fit
+MT-Bench is a human evaluation dataset for chat models. The human judgements
+are public, the GPT-4 judgements sit beside them, and anyone can download
+both. I ran two standard checks over them, a Bradley-Terry fit
 with intervals on the leaderboard and chance-corrected agreement between the
 GPT-4 judge and the humans it stands in for.
 
 I am not arguing that MT-Bench is bad. It is a well-built public dataset, which
 is why it is worth reading carefully. The narrower question is what these
 observations can actually distinguish, and in two places the answer is less than
-the numbers are usually read to support.
+the headline numbers suggest when they are read on their own.
 
 Everything below is reproducible. The data is `lmsys/mt_bench_human_judgments`
 at revision `f7d2896`. The code is `evalaudit` 0.4.0, which is on PyPI, and the
@@ -19,6 +19,15 @@ Krippendorff's alpha against the `krippendorff` package, and Cohen's kappa
 against `scikit-learn`. The width factor and the design effect are not among
 them. Both are ratios of two runs of the same bootstrap code, and no second
 implementation was run against them.
+
+*Note, 2026-12-14. Every figure here comes from evalaudit 0.4.0 from PyPI,
+and the one check in `q1_check_v021.py` from 0.2.1. Later releases fixed
+and reworded parts of the package, so a re-run on a later version can print
+some figures differently. The figures below are the ones those runs
+printed, and none has been changed. A few sentences that read as claims
+about evaluation in general now say they are about these votes and this
+judge. Everything here is about one benchmark, its human judges and its
+GPT-4 judge.*
 
 ---
 
@@ -65,22 +74,24 @@ The other is clustering. Resampling single comparisons treats 2,575 judgements
 spread over 80 prompts as independent. They are not. Correcting for that widens
 the gap intervals. Over the fifteen pairs, the mean width under the question
 bootstrap is 1.58 times the mean width under the comparison bootstrap, a design
-effect of 2.48. Single pairs vary around that ratio. An analysis that skips it
-reports intervals about a third too narrow.
+effect of 2.48. Single pairs vary around that ratio. On these votes an analysis
+that skips it reports intervals about a third too narrow.
 
-A leaderboard prints a total order whether or not the data carries one, and it
-carries no marker for where the support runs out. That order is partly a
-rendering choice. Two models being genuinely close is a normal outcome, and 2,575
-votes is a respectable sample. The gap is in the presentation.
+A leaderboard built from these votes prints a total order whether or not the
+data carries one, and it carries no marker for where the support runs out. That
+order is partly a rendering choice. Two models coming out this close is not a
+flaw in the votes, and 2,575 votes is a respectable sample. The gap is in the
+presentation.
 
 ---
 
 ## 2. The judge against the human baseline
 
-MT-Bench ships GPT-4 judgements alongside the human ones, and GPT-4-as-judge has
-since become a standard substitute for human raters. So the question worth asking
-is how well the substitute matches what it replaced, and how well the humans
-matched each other.
+MT-Bench ships GPT-4 judgements alongside the human ones, and the paper that
+released them argued that a strong LLM judge such as GPT-4 can stand in for
+human preferences. So the question worth asking here is how well this judge
+matches the humans it stands in for on these comparisons, and how well those
+humans matched each other.
 
 The figure usually quoted for this dataset is 88.4% agreement with Cohen's kappa
 0.767, on 1,078 comparisons. I reproduce it exactly. Krippendorff's alpha on the
@@ -130,8 +141,8 @@ same mistake as reading a leaderboard for overlapping error bars.
 
 ### Why dropping ties changes the answer
 
-Restricting to decisive comparisons does not remove a random subset. It removes
-the hard ones, from both sides.
+On these comparisons, restricting to decisive ones does not remove a random
+subset. It removes the hard ones, from both sides.
 
 Of the 308 comparisons that the decisive-only rule discards, 83 are ones the
 judge called even and 225 are ones where fewer than two humans were decisive. On
@@ -139,8 +150,9 @@ that second group, human-human alpha is -0.300. Those are the comparisons people
 could not agree about, and the convention drops them before measuring how well
 people agree.
 
-So the usual reporting runs on the subset everyone found easy. That is selection
-on the thing being measured, and it inflates both figures.
+So the decisive-only figures for this dataset run on the subset everyone found
+easy. That is selection on the thing being measured, and here it inflates both
+figures.
 
 ### The number also depends on a coding choice
 
@@ -154,8 +166,8 @@ Same judgements, same pairs, three defensible ways to write down who won, and a
 spread of 0.38 in the headline reliability statistic. Chance-corrected agreement
 depends on how often each category is used, and the coding decides the marginals.
 
-I have not seen this choice stated in any paper that reports a judge-agreement
-figure. It should be.
+Nothing in these votes says which coding is the right one. So a judge-agreement
+figure for MT-Bench should state the coding it used.
 
 ### On the decisive comparisons the judge comes out ahead
 
@@ -197,15 +209,15 @@ human-human.
 
 ### What this means for using a judge
 
-So a judge-human agreement number cannot be read on its own. Put the
-human-human number from the same comparisons beside it, or you cannot tell a
-judge that tracks people from a set of comparisons people found easy.
+So on MT-Bench a judge-human agreement number cannot be read on its own. Put
+the human-human number from the same comparisons beside it, or you cannot tell
+a judge that tracks people from a set of comparisons people found easy.
 
 Both numbers move with the sample and the coding, and on this dataset they move
 a long way. Human-human alpha runs from 0.478 over every comparison two humans
 judged up to 0.692 on the decisive ones. On those decisive ones the coding alone
-moves it from 0.514 to 0.798. Quote a judge-agreement figure without the sample
-definition and the coding beside it and you have not said much.
+moves it from 0.514 to 0.798. A judge-agreement figure for this dataset quoted
+without the sample definition and the coding beside it does not say much.
 
 ---
 
@@ -213,7 +225,9 @@ definition and the coding beside it and you have not said much.
 
 **Data.** `lmsys/mt_bench_human_judgments` at revision `f7d2896`, both the
 `human` split (3,355 rows) and the `gpt4_pair` split (2,400 rows). 2,575 human
-votes are decisive.
+votes are decisive. The dataset was released with Zheng et al., "Judging
+LLM-as-a-Judge with MT-Bench and Chatbot Arena", NeurIPS 2023 Datasets and
+Benchmarks track, arXiv:2306.05685.
 
 **Leaderboard.** Bradley-Terry on the 2,575 decisive votes, 2,000 bootstrap resamples,
 seed 0, clustered on `question_id`. Separability is the interval on the gap
@@ -247,9 +261,11 @@ bootstrap intervals. Every interval in this post is one of those.
 
 **What this is not.** I did not design MT-Bench, I did not collect these votes,
 and nothing here says the published ordering is wrong. It says that for one pair
-the data does not carry an ordering, that a judge-human agreement figure means
-little without the human-human figure beside it, and that the conventions used
-to produce that figure inflate it.
+these votes do not carry an ordering, that on this dataset a judge-human
+agreement figure means little without the human-human figure beside it, and
+that the conventions used to produce that figure inflate it here. Nothing here
+was run on another benchmark, another set of human judges or another judge
+model.
 
 **Reproducing it.** `pip install evalaudit==0.4.0 krippendorff choix
 scikit-learn pyarrow`, then run the scripts in `analysis/`. The three reference
