@@ -16,7 +16,7 @@ import numbers
 import re
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from decimal import (
     ROUND_HALF_EVEN,
     Context,
@@ -47,15 +47,14 @@ import pandas as pd
 def _figure(x: float, places: int, scale: int = 0, lines=()) -> str:
     """x times 10**scale at fixed decimal places, with more where needed.
 
-    A value that rounds onto a line it is not on prints as the line plus its
-    gap, with the gap to two significant figures and trailing zeros trimmed.
-    So 0.00004 at three places is 0.00004, and -0.00004 keeps its minus
-    sign. Zero is always a line. ``lines`` adds others, in the units of x. A
-    value exactly on a line prints at the fixed places, and zero prints with
-    no minus sign.
+    A value that rounds onto a line it is not on gets more places. Zero is
+    always a line. ``lines`` adds others, in the units of x. _parted_from
+    gives the figure for one line. Near several lines at once the one with
+    the most places is printed, since it keeps off all of them. A value
+    exactly on a line prints at the fixed places, and so does one with no
+    digits past them, such as 0.6 beside 0.59996. Zero prints with no minus
+    sign.
 
-    The gap is taken in floats, which is exact this close to the line. It is
-    rounded and added in decimal arithmetic in _RATE_CONTEXT, as _rate does.
     A figure that would take more than _MOST_PLACES decimal places prints in
     scientific notation, by _written_out, so 1e-300 is 1e-300.
     """
@@ -66,14 +65,43 @@ def _figure(x: float, places: int, scale: int = 0, lines=()) -> str:
         return f"{x}"
     factor = 10**scale
     shown = round(x * factor, places)
-    for line in (0.0, *lines):
-        line = float(line)
-        if x != line and shown == round(line * factor, places):
-            with localcontext(_RATE_CONTEXT):
-                gap = _two_figures(Decimal(x - line)).scaleb(scale)
-                value = Decimal(repr(line)).scaleb(scale) + gap
-                return _written_out(value)
-    return f"{x * factor:.{places}f}"
+    parted = [
+        _parted_from(x, float(line), places, scale)
+        for line in (0.0, *lines)
+        if x != line and shown == round(float(line) * factor, places)
+    ]
+    text = f"{x * factor:.{places}f}"
+    if parted and Decimal(repr(x)).scaleb(scale) != Decimal(text):
+        return max(parted, key=lambda figure: figure[0])[1]
+    return text
+
+
+def _parted_from(x: float, line: float, places: int, scale: int) -> tuple:
+    """x beside a line it rounds onto, as the places it takes and the text.
+
+    The fewest places past ``places`` that part the two are found first. A
+    line that prints in full there, such as 0 or 0.667, takes the gap to two
+    significant figures, with trailing zeros trimmed. So 0.00004 at three
+    places is 0.00004, and -0.00004 keeps its minus sign. The gap is taken
+    in floats, which is exact this close to the line. It is rounded and
+    added in decimal arithmetic in _RATE_CONTEXT, as _rate does.
+
+    A line with more digits than that is a worked-out figure, such as the
+    lower end of an interval. It has digits past the gap, and adding it would
+    print them as digits of x. So x is rounded at the fewest places that part
+    the two. The line beside x prints to the same places, and 0.78954199
+    beside 0.79001779 reads 0.7895 beside 0.7900.
+    """
+    with localcontext(_RATE_CONTEXT):
+        value = Decimal(repr(x)).scaleb(scale)
+        base = Decimal(repr(line)).scaleb(scale)
+        at = places + 1
+        while Decimal(f"{value:.{at}f}") == Decimal(f"{base:.{at}f}"):
+            at += 1
+        if at <= _MOST_PLACES and Decimal(f"{base:.{at}f}") != base:
+            return at, f"{value:.{at}f}"
+        gap = _two_figures(Decimal(x - line)).scaleb(scale)
+        return -gap.as_tuple().exponent, _written_out(base + gap)
 
 
 # The most decimal places a figure is written out with. 8.3e-17 still
@@ -137,6 +165,22 @@ def _agree(x: float, lines=()) -> str:
     """Alpha or kappa to three places. 1 is perfect agreement, the end of
     the scale, so 0.9998 prints as 0.9998 and not as 1.000."""
     return _num(x, (1.0, *lines))
+
+
+def _line_as_given(line: float) -> str:
+    """A line set for alpha, with the digits it was given, up to six places.
+
+    Three places or more, so 0.7 prints as 0.700 and 0.7125 as 0.7125. A
+    figure read against 0.7125 beside a line printed as 0.713 could sit on
+    the wrong side of it. A line worked out by the caller, such as 2 / 3,
+    prints at six places. None prints on 0, 0.667, 0.800 or 1 unless it is
+    on it.
+    """
+    text = _figure(line, 6, lines=(1.0, _ALPHA_FLOOR, _ALPHA_RELIABLE))
+    if "e" in text:
+        return text
+    whole, _, places = text.partition(".")
+    return f"{whole}.{places.rstrip('0').ljust(3, '0')}"
 
 
 def _odds(x: float, lines=()) -> str:
@@ -1075,6 +1119,137 @@ def _span(width: float, binary: bool) -> str:
     return _num(width)
 
 
+# --------------------------------------------------------------------------
+# How results compare
+#
+# The dataclass decorator compares fields with ==, which raises on a frame
+# and reads a NaN as unequal to its own pickle. The result classes take
+# their == and hash from _Result, which reads the figures.
+# --------------------------------------------------------------------------
+
+_TABLES = (
+    pd.DataFrame, pd.Series, pd.Index, np.ndarray,
+    pd.api.extensions.ExtensionArray,
+)
+_NUMPY_TIMES = (np.datetime64, np.timedelta64)
+
+
+def _same_figures(a, b) -> bool:
+    """Whether two fields, or two cells of a table, hold the same figures.
+
+    Numbers are compared by value, so 10 and 10.0 are the same. A numpy
+    number is read as the Python number it holds, which is what its hash
+    reads too. NaN beside NaN is the same figure, and NaN beside None is
+    not. A numpy date or time span equals only another one, since numpy
+    reads one second as equal to 1. Tuples, lists and dicts are compared
+    part by part. Anything that raises when it is compared is unequal.
+    """
+    if a is b:
+        return True
+    try:
+        if isinstance(a, _TABLES) or isinstance(b, _TABLES):
+            return _same_table(a, b)
+        for kind in (tuple, list):
+            if isinstance(a, kind) and isinstance(b, kind):
+                return len(a) == len(b) and all(map(_same_figures, a, b))
+        if isinstance(a, dict) and isinstance(b, dict):
+            return a.keys() == b.keys() and all(
+                _same_figures(a[key], b[key]) for key in a
+            )
+        if isinstance(a, _NUMPY_TIMES) != isinstance(b, _NUMPY_TIMES):
+            return False
+        a, b = _plain_label(a), _plain_label(b)
+        return bool(a == b) or bool(a != a and b != b)
+    except Exception:
+        return False
+
+
+def _same_table(a, b) -> bool:
+    """Whether two tables hold the same cells under the same labels.
+
+    Both have to be frames, Series, indexes or arrays, and of one shape. Row
+    and column labels count, and so does the order. The type a column is
+    stored as does not, since it can change with the pandas version.
+    """
+    kind = next((k for k in _TABLES if isinstance(a, k)), None)
+    if kind is None or not isinstance(b, kind) or a.shape != b.shape:
+        return False
+    if kind is pd.DataFrame:
+        return (
+            _same_cells(a.columns, b.columns) and _same_cells(a.index, b.index)
+            and all(
+                _same_cells(a.iloc[:, k], b.iloc[:, k])
+                for k in range(a.shape[1])
+            )
+        )
+    if kind is pd.Series and not _same_cells(a.index, b.index):
+        return False
+    return _same_cells(a, b)
+
+
+def _same_cells(a, b) -> bool:
+    """Whether two columns, indexes or arrays of one shape hold the same
+    cells. A missing cell matches any other missing cell, since pandas
+    stores None and NaN alike."""
+    if a.dtype == b.dtype and isinstance(a.dtype, np.dtype) and (
+        a.dtype.kind in "biuf"
+    ):
+        return np.array_equal(a, b, equal_nan=True)
+    a = np.asarray(a, dtype=object).ravel()
+    b = np.asarray(b, dtype=object).ravel()
+    missing = pd.isna(a)
+    if not np.array_equal(missing, pd.isna(b)):
+        return False
+    return all(map(_same_figures, a[~missing], b[~missing]))
+
+
+def _hash_part(value):
+    """What the hash of a result reads of one field.
+
+    The field itself, with one stand-in for every NaN, whose own hash is
+    different for each. None for a table or a list, which can be edited, and
+    for a numpy date or time span, which can equal one held in another unit.
+    """
+    if isinstance(value, _NUMPY_TIMES):
+        return None
+    if isinstance(value, tuple):
+        return tuple(map(_hash_part, value))
+    try:
+        hash(value)
+        return "nan" if bool(value != value) else value
+    except Exception:
+        return None
+
+
+class _Result:
+    """How every result class, and AuditConfig, compares and hashes."""
+
+    def __eq__(self, other):
+        """Whether two results hold the same figures.
+
+        Two results of one class are equal when every field is. Numbers are
+        compared by value, and NaN beside NaN is the same figure. A table is
+        compared cell by cell, with its row and column labels. The answer is
+        always True or False. The comparison is exact, so two bootstrap runs
+        without a seed are usually unequal.
+        """
+        if other.__class__ is not self.__class__:
+            return NotImplemented
+        return all(
+            _same_figures(getattr(self, f.name), getattr(other, f.name))
+            for f in fields(self)
+        )
+
+    def __hash__(self):
+        """A hash of the figures. Equal results have equal hashes.
+
+        It leaves out the tables, since a frame can be edited in place. So
+        an edit to a table never moves the hash, and it can make two equal
+        results unequal.
+        """
+        return hash(tuple(_hash_part(getattr(self, f.name)) for f in fields(self)))
+
+
 # A bootstrap interval on fewer scores than this runs too narrow, and the
 # summary says so. In examples/small_sample_bootstrap_study.py the 95%
 # interval held the true mean of normal scores on 89.4% of samples at 10
@@ -1082,8 +1257,8 @@ def _span(width: float, binary: bool) -> str:
 _NARROW_BOOTSTRAP = 20
 
 
-@dataclass(frozen=True)
-class ScoreCI:
+@dataclass(frozen=True, eq=False)
+class ScoreCI(_Result):
     """Confidence interval on a single eval score.
 
     On fewer than 20 scores, the summary of a bootstrap interval says that
@@ -1236,6 +1411,22 @@ def _exact_falls_short(comparison) -> bool:
     )
 
 
+def _parting_exact_test(comparison) -> Optional[str]:
+    """The exact test that disagrees on a borderline margin, or None.
+
+    For a comparison :func:`_parts_about_zero` picks out. When the interval
+    and the method's own test part, that test is the one to name and this
+    is None. When those two agree, the exact test is the one that does not
+    back them. The summary and audit's borderline finding both read this,
+    so the two name one test.
+    """
+    if (not comparison.crosses_zero) != _rejects(
+        comparison.p_value, comparison.confidence
+    ):
+        return None
+    return _exact_test(comparison)
+
+
 # The exact test that checks a winner on 0/1 scores, keyed on (paired,
 # method). compare_independent and compare_paired set ``exact_p_value``
 # for these and leave it None for every other method.
@@ -1253,7 +1444,8 @@ def _exact_test(comparison) -> Optional[str]:
     and the signed-rank test refuse 0/1 scores. McNemar's own p-value is
     exact below 25 items that changed. From 25 to 1,000 its chi-square
     rejected only where the exact test did too, at the levels
-    tests/test_compare.py checks. A value set on any other result, such as
+    tests/test_compare.py checks, all of them 20% or under. The gap opens at
+    a level of about 31%. A value set on any other result, such as
     one built by hand, is ignored.
     """
     if not getattr(comparison, "binary", False):
@@ -1264,8 +1456,8 @@ def _exact_test(comparison) -> Optional[str]:
     )
 
 
-@dataclass(frozen=True)
-class ComparisonResult:
+@dataclass(frozen=True, eq=False)
+class ComparisonResult(_Result):
     """Result of comparing two systems.
 
     Returned by both entry points. ``paired`` says which one produced it,
@@ -1438,10 +1630,11 @@ class ComparisonResult:
         """
         if not _parts_about_zero(self):
             return ""
-        if (not self.crosses_zero) == _rejects(self.p_value, self.confidence):
+        exact = _parting_exact_test(self)
+        if exact is not None:
             return (
                 f" The {self.method} interval is a large-sample method."
-                + self._parting(_exact_test(self), self.exact_p_value)
+                + self._parting(exact, self.exact_p_value)
             )
         test = _TEST_NAMES.get(self.method, f"The {self.method} test")
         return self._parting(test, self.p_value)
@@ -1491,8 +1684,8 @@ class ComparisonResult:
         return self.summary()
 
 
-@dataclass(frozen=True)
-class KappaResult:
+@dataclass(frozen=True, eq=False)
+class KappaResult(_Result):
     """Cohen's or Fleiss' kappa, with an item bootstrap interval.
 
     Here because people ask for kappa by name. Krippendorff's alpha handles
@@ -1819,8 +2012,8 @@ def _no_change(alpha: float, without: float, delta: float) -> bool:
     return bool(abs(float(delta)) <= _DROPOUT_ROUNDING_ULPS * np.spacing(largest))
 
 
-@dataclass(frozen=True)
-class AgreementResult:
+@dataclass(frozen=True, eq=False)
+class AgreementResult(_Result):
     """Krippendorff's alpha, plus the two tables that say where it came from.
 
     ``item_disagreement`` ranks items by how much the graders differed on
@@ -1860,6 +2053,7 @@ class AgreementResult:
     and ``rater_dropout`` are ordinary DataFrames, built fresh for each
     call and shared with nothing else, so editing one changes that result
     and nothing more. Copy them before editing if the original matters.
+    ``==`` compares the frames cell by cell, and the hash leaves them out.
 
     ``identical_items`` is True when two or more items were graded more
     than once and all of them carry the same ratings, whichever rater gave
@@ -2190,8 +2384,8 @@ def _join(names) -> str:
     return ", ".join(str(n) for n in names[:-1]) + f", and {names[-1]}"
 
 
-@dataclass(frozen=True)
-class BTResult:
+@dataclass(frozen=True, eq=False)
+class BTResult(_Result):
     """Bradley-Terry ratings, and how few of the models they actually order.
 
     ``ratings`` carries one row per model with its rating, an interval and
@@ -2278,7 +2472,8 @@ class BTResult:
     frames inside are ordinary pandas frames and can still be edited in
     place. No frame shares memory with the input or with another result,
     so an edit changes only the frame it is made on. Copy a frame before
-    editing it if the result is still in use.
+    editing it if the result is still in use. ``==`` compares the frames
+    cell by cell, and the hash leaves them out.
     """
 
     ratings: pd.DataFrame
@@ -2695,8 +2890,8 @@ def _set_aside(n: int, what: str, because: str) -> str:
     return f" {n} {what}{_plural('item', n)} {verb} set aside because {because}."
 
 
-@dataclass(frozen=True)
-class _SliceRows:
+@dataclass(frozen=True, eq=False)
+class _SliceRows(_Result):
     """``by_slice`` as the slice rule reads it, one entry for each row.
 
     ``interval`` marks a slice with an interval of its own. ``fixed`` marks
@@ -2714,8 +2909,8 @@ class _SliceRows:
     enough: np.ndarray
 
 
-@dataclass(frozen=True)
-class JudgeValidation:
+@dataclass(frozen=True, eq=False)
+class JudgeValidation(_Result):
     """How well an LLM judge's labels line up with human labels.
 
     ``agreement`` is Krippendorff's alpha between the two, so it is the same
@@ -2737,14 +2932,18 @@ class JudgeValidation:
     always the first row. A slice with a lower figure can hold too few items
     or have no interval, and the summary counts those it passed over. When
     only slices of fewer than 30 items sit below, ``worst_slice`` is None and
-    the summary calls the lowest of them provisional.
+    the summary calls the lowest of them provisional. Beside a named slice
+    it names or counts the thinner ones that sit below as well. A slice with
+    a figure under the overall lower bound and no interval to place it with
+    is named or counted too, whatever the other slices do.
     ``slice_is_distinguishable`` gives the rule in full, and how often it
     names a slice by chance.
 
     The result is frozen at the top level only. ``by_slice`` is a pandas
     frame, and pandas frames stay editable, so an edit to it changes this
     result's table. Each call builds a new frame that shares nothing with
-    the caller's inputs. Copy it before editing it.
+    the caller's inputs. Copy it before editing it. ``==`` compares the
+    frame cell by cell, and the hash leaves it out.
 
     The fields that start with ``baseline_`` are filled when a human
     baseline was given, and ``ties`` records its coding, ``"category"`` or
@@ -2873,14 +3072,23 @@ class JudgeValidation:
         because no resample can move its agreement. That figure is read as it
         stands, so the slice sits below when the figure is under the bound. A
         slice of items the humans all fail and the judge all passes is one.
-        A slice with no interval for any other reason is passed over.
+        A slice with no interval for any other reason is passed over. When
+        its figure is under the bound the summary names it, or counts it
+        beside others like it, whichever slices sit below. A slice with a
+        figure as low as the named one and an interval that reaches the bound
+        is passed over too, and the summary names or counts it the same way.
+        ``audit`` names the three lowest of each kind where the summary only
+        counts them.
 
         When only slices of fewer than 30 items sit below, this is False and
         ``worst_slice`` is None. The summary then calls the lowest of them
         provisional, and ``audit`` gives a warning at most. When this is
         True, ``audit`` reads every slice it counts against the line it
         holds the judge to, and any one whose own interval does not sit
-        wholly above that line is a critical finding.
+        wholly above that line is a critical finding. The slices of fewer
+        than 30 items below the bound are named there as well, and when
+        every counted slice clears the line they still turn the pass into
+        that warning.
 
         The more slices there are, the more often one is named by chance. In
         ``examples/slice_naming_study.py`` the judge is equally accurate on
@@ -2930,8 +3138,9 @@ class JudgeValidation:
     @property
     def _provisional_slice(self):
         """The row of the lowest slice below the overall interval, when only
-        slices of fewer than 30 items sit there, or None. ``audit`` turns it
-        into a warning."""
+        slices of fewer than 30 items sit there, or None. The summary then
+        calls it provisional. ``audit`` reads every thin slice there, beside
+        larger ones too."""
         rows = self._slice_rows()
         if not rows.below.any() or (rows.below & rows.enough).any():
             return None
@@ -3362,12 +3571,26 @@ class JudgeValidation:
         others = np.arange(rows.alpha.size) != lead
         as_low = others & self._as_low_as(rows, lead)
         named = bool(rows.enough[lead])
+        unplaced = self._unplaced(rows)
+        aside = self._unplaced_aside(
+            unplaced & ~as_low, "that bound", bool((unplaced & as_low).any())
+        )
+        over = self._passed(rows, lead)
+        # A slice named alone further on has its figure printed. The bound
+        # and the figure of this slice are read beside it, so each parts from
+        # that figure unless the summary calls the two the same.
+        beside = self._lone_figure(rows, unplaced & ~as_low)
+        lower = tuple(
+            figure for figure in self._lone_figure(rows, over)
+            if not _no_change(alpha, figure, figure - alpha)
+        )
 
         opening = "Worst slice" if named and not as_low.any() else "Slice"
         if rows.fixed[lead]:
             text = (
-                f" {opening} {name!r} agrees at {_agree(alpha, (bottom,))} on "
-                f"{count} items, below the {_agree(bottom, (alpha,))} lower "
+                f" {opening} {name!r} agrees at "
+                f"{_agree(alpha, (bottom, *lower))} on {count} items, below "
+                f"the {_agree(bottom, (alpha, *beside))} lower "
                 f"bound on the overall figure. Every item in it carries the "
                 f"same two labels, whichever side gave which, so no resample "
                 f"can move that figure and it has no interval."
@@ -3375,10 +3598,11 @@ class JudgeValidation:
         else:
             top = row["ci_high"]
             text = (
-                f" {opening} {name!r} agrees at {_agree(alpha)} on {count} "
-                f"items, and its interval tops out at "
+                f" {opening} {name!r} agrees at {_agree(alpha, lower)} on "
+                f"{count} items, and its interval tops out at "
                 f"{_agree(top, (bottom,))}, clear of the "
-                f"{_agree(bottom, (top,))} lower bound on the overall figure."
+                f"{_agree(bottom, (top, *beside))} lower bound on the "
+                f"overall figure."
             )
         if named:
             text += " The headline number is carried by the rest of the data."
@@ -3391,9 +3615,80 @@ class JudgeValidation:
             )
 
         also = others & rows.below & (rows.enough == rows.enough[lead])
+        text += self._also_below(also, named)
+        if named:
+            text += self._thin_below(rows.below & ~rows.enough & ~as_low)
+        return text + self._passed_over(rows, lead, over, named) + aside
+
+    def _lone_figure(self, rows: _SliceRows, among: np.ndarray) -> tuple:
+        """The figure of the one slice in ``among``, or nothing when it holds
+        none or several, since the summary then prints no figure of theirs."""
+        return tuple(rows.alpha[among]) if among.sum() == 1 else ()
+
+    def _unplaced(self, rows: _SliceRows) -> np.ndarray:
+        """Which slices have a figure under the overall lower bound and no
+        interval to place them with. A slice read as fixed is placed by its
+        figure, so it is not one of them."""
+        if not self.has_interval:
+            return np.zeros(rows.alpha.size, dtype=bool)
+        return ~(rows.interval | rows.fixed) & (rows.alpha < self.ci_low)
+
+    def _unplaced_aside(self, unplaced: np.ndarray, bound: str,
+                        more: bool = False) -> str:
+        """The sentence on those slices, the same whatever else the summary
+        says. One is named and several are counted. ``bound`` is how the
+        count points at the overall lower bound. ``more`` is True when the
+        summary has already spoken of another such slice, so the count is of
+        the others.
+        """
+        at = np.flatnonzero(unplaced)
+        if at.size == 0:
+            return ""
+        if at.size == 1:
+            row = self.by_slice.iloc[at[0]]
+            return (
+                f" Slice {str(row['slice'])!r} agrees at "
+                f"{_agree(float(row['agreement']), (self.ci_low,))} on "
+                f"{int(row['n_items'])} items and has no interval to place it "
+                f"with."
+            )
         return (
-            text + self._also_below(also, named)
-            + self._passed_over(rows, lead, as_low & ~also, named)
+            f" {at.size}{' other' if more else ''} slices have a figure below "
+            f"{bound} and no interval to place them with."
+        )
+
+    @property
+    def _counts_an_unplaced_slice(self) -> bool:
+        """True when the summary counts a slice with a figure under the bound
+        and no interval, and does not name it. ``audit`` then names it."""
+        rows = self._slice_rows()
+        unplaced = self._unplaced(rows)
+        over = self._passed(rows, self._lead_slice())
+        aside = (unplaced & ~over).sum()
+        return bool(aside > 1 or ((unplaced & over).any() and over.sum() > 1))
+
+    @property
+    def _counted_wide_slices(self) -> np.ndarray:
+        """Which slices the summary counts as passed over and does not name,
+        when they do not sit below the overall interval and are not among
+        the unplaced. Their own intervals reach the overall one. One with no
+        interval lands here only when its figure is not under the bound,
+        which takes a picked slice whose figure is above its own interval.
+        ``audit`` names them. One passed over alone has its name in the
+        summary."""
+        rows = self._slice_rows()
+        over = self._passed(rows, self._lead_slice())
+        return (
+            over & ~rows.below & ~self._unplaced(rows) & (over.sum() > 1)
+        )
+
+    def _passed(self, rows: _SliceRows, lead: Optional[int]) -> np.ndarray:
+        """Which slices have a figure as low as the one the rule picked and
+        were passed over for it. None when no slice sits below."""
+        if not rows.below.any():
+            return np.zeros(rows.alpha.size, dtype=bool)
+        return self._as_low_as(rows, lead) & ~(
+            rows.below & (rows.enough == rows.enough[lead])
         )
 
     def _as_low_as(self, rows: _SliceRows, lead: int) -> np.ndarray:
@@ -3421,6 +3716,26 @@ class JudgeValidation:
         return (
             f" {at.size} other slices of {size} {_THIN_SLICE} items sit below "
             f"that bound too."
+        )
+
+    def _thin_below(self, thin: np.ndarray) -> str:
+        """The slices under 30 items that sit below beside a named one, with
+        a higher figure than its own. Those with a figure as low are counted
+        as passed over instead."""
+        at = np.flatnonzero(thin)
+        if at.size == 0:
+            return ""
+        if at.size == 1:
+            row = self.by_slice.iloc[at[0]]
+            return (
+                f" Slice {str(row['slice'])!r} sits below that bound as well "
+                f"on {int(row['n_items'])} {_plural('item', row['n_items'])}, "
+                f"fewer than the {_THIN_SLICE} a slice needs before it is "
+                f"named."
+            )
+        return (
+            f" {at.size} slices of fewer than {_THIN_SLICE} items sit below "
+            f"that bound as well."
         )
 
     def _passed_over(self, rows, lead, over: np.ndarray, named: bool) -> str:
@@ -3464,47 +3779,38 @@ class JudgeValidation:
     def _no_slice_below(self) -> str:
         """Why no slice is named, when the overall figure has an interval."""
         rows, lead = self._slice_rows(), self._lead_slice()
+        unplaced = self._unplaced(rows)
         if not (rows.interval | rows.fixed).any():
-            return (
+            bound = (
+                f"the {_agree(self.ci_low)} lower bound on the overall figure"
+            )
+            return self._unplaced_aside(unplaced, bound) + (
                 " No slice carries both an agreement figure and an interval, "
                 "so the data cannot show that the judge does worse on any one "
                 "slice. Do not read the top of the table as a failure."
             )
 
         row, bottom = self.by_slice.iloc[lead], self.ci_low
+        aside = self._unplaced_aside(unplaced, "that bound")
+        beside = self._lone_figure(rows, unplaced)
         alone = self._as_low_as(rows, lead).sum() == 1
         if rows.interval[lead] and alone and not row["ci_low"] > self.ci_high:
             top = row["ci_high"]
+            low = _agree(bottom, (top, *beside))
             return (
                 f" The lowest slice {str(row['slice'])!r} runs up to "
-                f"{_agree(top, (bottom,))} against a lower bound of "
-                f"{_agree(bottom, (top,))} on the overall figure. The two "
-                f"overlap, so the data cannot show that the judge does worse "
-                f"on any one slice. That does not mean it does equally well "
-                f"on all of them. Something is always last. Do not read the "
-                f"top of the table as a failure."
+                f"{low if top == bottom else _agree(top, (bottom,))} against "
+                f"a lower bound of {low} on the overall figure. The "
+                f"two overlap, so the data cannot show that the judge does "
+                f"worse on any one slice. That does not mean it does equally "
+                f"well on all of them. Something is always last.{aside} Do "
+                f"not read the top of the table as a failure."
             )
 
         # The lowest slice has no interval, ties with another, or runs
         # wholly above the overall interval. This much is true of them all.
-        unplaced = ~(rows.interval | rows.fixed) & (rows.alpha < bottom)
-        at = np.flatnonzero(unplaced)
-        aside, figures = "", ()
-        if at.size == 1:
-            row = self.by_slice.iloc[at[0]]
-            figures = (float(row["agreement"]),)
-            aside = (
-                f" Slice {str(row['slice'])!r} agrees at "
-                f"{_agree(figures[0], (bottom,))} on {int(row['n_items'])} "
-                f"items and has no interval to place it with."
-            )
-        elif at.size > 1:
-            aside = (
-                f" {at.size} slices have a figure below that bound and no "
-                f"interval to place them with."
-            )
         return (
-            f" No slice can be placed below the {_agree(bottom, figures)} "
+            f" No slice can be placed below the {_agree(bottom, beside)} "
             f"lower bound on the overall figure, so the data cannot show that "
             f"the judge does worse on any one slice. That does not mean it "
             f"does equally well on all of them.{aside} Do not read the top of "
@@ -3550,8 +3856,8 @@ def _position_status(design: str, n_pairs_scored: int, n_decisive: int,
     return _POSITION_TESTED
 
 
-@dataclass(frozen=True)
-class PositionBias:
+@dataclass(frozen=True, eq=False)
+class PositionBias(_Result):
     """Whether the judge favours whichever output it saw first.
 
     Two designs answer this question and they answer it with different
@@ -3918,8 +4224,8 @@ def _split_by_chance(p_value: float, confidence: float) -> bool:
     return bool(p_value == p_value and p_value > _complement(confidence))
 
 
-@dataclass(frozen=True)
-class LengthBias:
+@dataclass(frozen=True, eq=False)
+class LengthBias(_Result):
     """Two logistic fits on the same length difference, and they answer
     different questions.
 
@@ -4380,8 +4686,8 @@ def _points_to(x: float, places: int) -> str:
     return _trimmed(format(value, "f"))
 
 
-@dataclass(frozen=True)
-class PowerResult:
+@dataclass(frozen=True, eq=False)
+class PowerResult(_Result):
     """What an eval of a given size could find, or the size a target needs.
 
     One relation solved in two directions. ``solved_for`` says which, either
@@ -4414,8 +4720,13 @@ class PowerResult:
     rate of 1, where every pair is discordant, when the test rejects on no
     table of that many pairs. That happens only at a level between about
     1.2e-7 and 1.6e-6, on a few counts from 25 up. For an independent
-    design neither a rise nor a drop reaches the power, there is no such
-    figure, and ``difference`` is NaN.
+    design neither a rise nor a drop reaches the power on that
+    approximation, there is no such figure, and ``difference`` is NaN. The
+    score interval, and at times a plain winner, can still reach the power
+    there, as on 32 items at 95% power. So the summary says the limit is the
+    approximation's. On an even total it says whether a plain winner reaches
+    the power at the largest change, and on an odd one that this is not
+    worked out.
 
     ``discordance_assumed`` is True when no discordance rate was supplied
     and the default of 30% stood in. The summary says so every time. It
@@ -4445,8 +4756,9 @@ class PowerResult:
 
     ``rise`` and ``drop`` are the smallest rise and the smallest drop that
     reach the requested power, from detectable_effect on an independent
-    design. Either is NaN when no change that way reaches it before the
-    pass rate hits 100% or 0%. Both are None elsewhere.
+    design. Either is NaN when no change that way reaches it on the normal
+    approximation before the pass rate hits 100% or 0%. Both are None
+    elsewhere.
 
     ``shipped_power`` is the power of the shipped McNemar test at the
     effect at issue, summed over the tables the eval could produce. audit's
@@ -4461,9 +4773,13 @@ class PowerResult:
     less often than the interval clears zero. From detectable_effect it is
     at the smallest difference, and from min_sample_size at the size and
     difference. It is None on a paired design, on an odd total, above
-    10,000 items per group and when nothing is attainable. The summary then
-    says the figures are the interval's and that a plain winner has
-    somewhat less power. It was added in 0.7.0, last, with a default.
+    10,000 items per group and when nothing is attainable. On an odd total
+    and above 10,000 items per group the summary says the figures are the
+    interval's and that the chance of a plain winner is not worked out. That
+    chance can be above or below the figures. Where nothing is attainable on
+    an even total the summary says whether a plain winner reaches the power
+    at the largest change. The field was added in 0.7.0, last, with a
+    default.
     """
 
     difference: float
@@ -4624,11 +4940,28 @@ class PowerResult:
             found = f"a {self.direction} of {found}"
         elif self.direction == "either":
             found += " in either direction"
-        return (
+        head = (
             f" At {_rate(self.power)} power and {_a(_rate(self.alpha))} "
             f"significance level{against} the smallest difference it could "
-            f"have found is {found}. A smaller difference could still reach "
-            f"significance here, with a chance below {_rate(self.power)}."
+            f"have found is {found}."
+        )
+        smaller = (
+            f" A smaller difference could still reach significance here, with "
+            f"a chance below {_rate(self.power)}"
+        )
+        if self.paired:
+            # Away from the settings the study measured, the shipped test can
+            # reach the power below this difference. On 39 pairs at a 30%
+            # rate it has 91.0% a hair under the 26.97 points quoted for 90%.
+            if self._falls_short_of_the_formula():
+                return head + smaller + "."
+            return head + smaller + " on the normal approximation."
+        # The interval, and at times a plain winner, can reach the power at a
+        # smaller difference than the approximation gives.
+        return (
+            head
+            + " That figure is the normal approximation's."
+            + smaller + " on that approximation."
             + self._other_way_reach()
         )
 
@@ -4650,14 +4983,43 @@ class PowerResult:
             )
         room = self.baseline if other == "drop" else 1.0 - self.baseline
         baseline = _a(_rate(self.baseline))
+        power = _rate(self.power)
         if room <= 0:
-            reason = f"{baseline} baseline leaves no room for a {other}"
-        else:
-            reason = (
-                f"{baseline} baseline leaves room for a {other} of at most "
-                f"{_point_count(room)}"
+            # No test reaches the power here, whatever its arithmetic.
+            return (
+                f" No {other} reaches {power} power here, since {baseline} "
+                f"baseline leaves no room for a {other}."
             )
-        return f" No {other} reaches {_rate(self.power)} power here, since {reason}."
+        text = (
+            f" On the normal approximation no {other} reaches {power} power "
+            f"here, since {baseline} baseline leaves room for a {other} of at "
+            f"most {_point_count(room)}."
+        )
+        chance, reaches = self._plain_limit(other)
+        if reaches:
+            text += (
+                f" Summed over the tables these groups could produce, a plain "
+                f"winner still comes up {_rate(chance)} of the time at a "
+                f"{other} that large."
+            )
+        return text
+
+    def _plain_limit(self, way: str) -> tuple:
+        """The chance of a plain winner at the largest rise or drop, and
+        whether it reaches the power.
+
+        The approximation can put a way out of reach that a plain winner
+        reaches. With 21 items in each group, a 30% baseline and the
+        defaults, a plain winner comes up 80.2% of the time at a 30-point
+        drop. (None, False) where the chance is not worked out, as on an odd
+        total.
+        """
+        # power.py imports this module, so its rule is fetched at call time.
+        from .power import _plain_at_the_limit
+
+        return _plain_at_the_limit(
+            self.n, self.baseline, way, self.alpha, self.power
+        )
 
     def _change_word(self) -> str:
         """The noun for the difference, which names its way when it has one."""
@@ -4669,8 +5031,14 @@ class PowerResult:
         """For min_sample_size, how the other way compares with this one.
 
         Pass rates nearer 50% vary more, so a change toward 50% has less
-        power than the same change away from it. A change that would leave
-        the scale has none at all.
+        power than the same change away from it on the normal approximation.
+        Over the tables of a small eval it can be the other way. On 8 items
+        in each group, 40 points and a 60% baseline, the interval clears
+        zero on 44.7% of samples at a drop and on 40.6% at a rise. So the
+        sentence names the approximation. The power there is worked out both
+        ways, and the sentence is left out where it does not bear the reason
+        out. That takes a power within a point or so of the level. A change
+        that would leave the scale has no power at all.
         """
         if self.paired or self.direction not in ("rise", "drop"):
             return ""
@@ -4683,44 +5051,107 @@ class PowerResult:
             return (
                 " A drop that large would put the other pass rate below 0%."
             )
-        if self.baseline < 0.5:
-            return (
-                " A drop of the same size would have more power, since pass "
-                "rates further from 50% vary less."
-            )
-        return (
-            " A drop of the same size would have less power, since pass "
-            "rates nearer 50% vary more."
+        if self.n < 2:
+            return ""
+        # power.py imports this module, so its formula is fetched at call
+        # time. A drop from a baseline is a rise from 1 - baseline.
+        from .power import _power_independent
+
+        rise, drop = (
+            _power_independent(self.n / 2, start, self.difference, self.alpha)
+            for start in (self.baseline, 1.0 - self.baseline)
         )
+        opening = (
+            " On the normal approximation a drop of the same size would have "
+        )
+        if self.baseline < 0.5 and drop > rise:
+            return opening + (
+                "more power, since pass rates further from 50% vary less."
+            )
+        if self.baseline > 0.5 and drop < rise:
+            return opening + (
+                "less power, since pass rates nearer 50% vary more."
+            )
+        return ""
 
     def _out_of_reach(self) -> str:
         null = " A null result from this eval says little about the systems."
         if self.paired and not self.has_difference:
-            # The cap on a difference is not the cause here.
+            # The cap on a difference is not the cause here. As in
+            # _past_the_cap, the sentence on a null result goes where the
+            # shipped test reaches the power at a difference equal to the
+            # rate, as on 15 pairs at a rate of 1 and a level of 1e-4.
+            if self._one_way_reaches()[1]:
+                return self._no_difference()
             return self._no_difference() + null
         if self.paired:
             return self._past_the_cap()
         rise, drop = 1.0 - self.baseline, self.baseline
         if drop <= 0:
-            room = (
-                f"a rise of at most {_point_count(rise)} and none for a "
-                f"drop, and that rise does not reach"
-            )
+            room = f"a rise of at most {_point_count(rise)} and none for a drop"
+            short = "that rise does not reach"
         elif rise <= 0:
-            room = (
-                f"a drop of at most {_point_count(drop)} and none for a "
-                f"rise, and that drop does not reach"
-            )
+            room = f"a drop of at most {_point_count(drop)} and none for a rise"
+            short = "that drop does not reach"
         else:
             room = (
                 f"a rise of at most {_point_count(rise)} and a drop of at "
-                f"most {_point_count(drop)}, and neither reaches"
+                f"most {_point_count(drop)}"
             )
-        return (
+            short = "neither reaches"
+        text = (
             f" {_a(_rate(self.baseline)).capitalize()} baseline leaves room "
-            f"for {room} {_rate(self.power)} power with this many items. So "
-            f"no difference of any size reaches that power here. A null "
-            f"result from this eval says little about the systems."
+            f"for {room}. On the normal approximation {short} "
+            f"{_rate(self.power)} power with this many items, so on that "
+            f"approximation no difference of any size reaches it here."
+        )
+        best = self._plain_out_of_reach()
+        if best:
+            # As in _past_the_cap, the sentence on a null result would sit
+            # badly beside a chance that reaches the power.
+            return text + best
+        if all(self._plain_limit(way)[0] is None for way in ("rise", "drop")):
+            # A plain winner can still reach the power here, as on 27 items
+            # at 90% power, where it comes up at least 91.0% of the time at
+            # 50 points. The closing sentence says its chance is not worked
+            # out, and nothing is said on a null result.
+            return text
+        return text + (
+            f" Summed over the tables these groups could produce, a plain "
+            f"winner falls short of {_rate(self.power)} at every difference "
+            f"too."
+        ) + null
+
+    def _plain_out_of_reach(self) -> str:
+        """Where a plain winner reaches the power on an independent eval the
+        normal approximation puts out of reach, or an empty string.
+
+        The approximation can fall short where the exact chance does not.
+        With 16 items in each group against a 50% baseline and a 5% level it
+        puts 95% power out of reach, and a plain winner comes up 96.2% of the
+        time at 50 points. A plain winner comes up more often the larger the
+        change, so the largest rise and the largest drop are the two to look
+        at. The better one is named, and on a baseline of a half they are the
+        same.
+        """
+        if self.paired or self.attainable:
+            return ""
+        reached = [
+            (chance, way) for way in ("rise", "drop")
+            for chance, reaches in [self._plain_limit(way)] if reaches
+        ]
+        if not reached:
+            return ""
+        chance, way = max(reached)
+        room = self.baseline if way == "drop" else 1.0 - self.baseline
+        smaller = way
+        if self.baseline == 0.5:
+            way, smaller = "rise or drop", "change"
+        return (
+            f" Summed over the tables these groups could produce, a plain "
+            f"winner does better than that. It comes up {_rate(chance)} of "
+            f"the time at a {way} of {_point_count(room)}, and less often at "
+            f"any smaller {smaller}."
         )
 
     def _past_the_cap(self) -> str:
@@ -4786,15 +5217,22 @@ class PowerResult:
         if not (self.paired and self.solved_for == "difference"
                 and self.has_difference and not self.attainable):
             return None
+        most, reaches = self._one_way_reaches()
+        return most if reaches else None
+
+    def _one_way_reaches(self) -> tuple:
+        """The shipped test's power at a paired difference equal to the
+        rate, the most it has at any difference, and whether that reaches
+        the power asked for."""
         # power.py imports this module, so its rules are fetched at call
         # time.
         from .power import _one_way_power, _shipped_reaches
 
         rate = self.discordance_rate
         most = _one_way_power(self.n, rate, self.alpha)
-        if _shipped_reaches(self.n, rate, rate, self.alpha, self.power, most):
-            return most
-        return None
+        return most, _shipped_reaches(
+            self.n, rate, rate, self.alpha, self.power, most
+        )
 
     def _no_difference(self) -> str:
         """Why a paired eval has no difference in reach at any size.
@@ -5001,6 +5439,17 @@ class PowerResult:
             " That is a conservative stand-in and it is not a measurement."
         )
 
+    def _falls_short_of_the_formula(self) -> bool:
+        """Whether this paired result sits where the study found the shipped
+        test short of the formula at every setting it looked at."""
+        rate = self.discordance_rate
+        return (
+            self.power == 0.8 and self.alpha == 0.05
+            and _MEASURED_PAIRS[0] <= self.n <= _MEASURED_PAIRS[1]
+            and rate is not None
+            and _MEASURED_RATES[0] <= rate <= _MEASURED_RATES[1]
+        )
+
     def _floor_sentence(self) -> str:
         """How the normal approximation sits against the shipped test.
 
@@ -5013,14 +5462,8 @@ class PowerResult:
         far off either way. So no other sentence gives the gap a direction.
         """
         opening = " This is the standard normal approximation for McNemar"
-        rate = self.discordance_rate
         discordant = self.n if self.n_discordant is None else self.n_discordant
-        if (
-            self.power == 0.8 and self.alpha == 0.05
-            and _MEASURED_PAIRS[0] <= self.n <= _MEASURED_PAIRS[1]
-            and rate is not None
-            and _MEASURED_RATES[0] <= rate <= _MEASURED_RATES[1]
-        ):
+        if self._falls_short_of_the_formula():
             return opening + (
                 ", and it runs a little ahead of the continuity-corrected and "
                 "exact forms evalaudit actually uses. Read the number as a "
@@ -5042,14 +5485,25 @@ class PowerResult:
         )
 
     def _small_size_sentence(self) -> str:
-        """For min_sample_size, a caution on a paired size under a dozen.
+        """For min_sample_size, how a paired size sits against the shipped
+        test.
 
-        At 6 pairs the shipped test has 0.531 for a 90-point difference at a
-        90% rate, and 0.997 for a 99.9-point difference at a rate of 1, so
-        the caution gives no direction.
+        The size is the normal approximation's. The shipped test has 0.784
+        on the 940 pairs given for 5 points at 80% power and a 30% rate, and
+        0.937 on the 50 given for 19.7 points at 90% power and a 20% rate.
+        So the summary asks for room above the size, as audit's power
+        finding does. Under a dozen pairs the size can be well off. At 6
+        pairs the shipped test has 0.531 for a 90-point difference at a 90%
+        rate, and 0.997 for a 99.9-point difference at a rate of 1, so the
+        caution there gives no direction.
         """
         if self.n >= _FEW_PAIRS:
-            return ""
+            return (
+                f" This size comes from the normal approximation. The test "
+                f"evalaudit runs can have more or less than "
+                f"{_rate(self.power)} power with this many pairs, so leave "
+                f"room above that size."
+            )
         return (
             f" With this few pairs the normal approximation behind this size "
             f"can be well off. At this size the power of the test evalaudit "
@@ -5081,10 +5535,16 @@ class PowerResult:
 
         On an independent design the score interval clears zero exactly
         when the pooled z test rejects, and a plain winner also needs
-        Fisher's exact test. So the figures are the interval's. Where
-        ``plain_winner_power`` is set the summary gives the chance of a
-        plain winner, and where it is not it says the figures are the
-        interval's and a plain winner has somewhat less power.
+        Fisher's exact test. So the figures are the interval's, worked out on
+        the test's normal approximation. Where ``plain_winner_power`` is set
+        the summary gives the chance of a plain winner. On an odd total or a
+        very large one it says that chance is not worked out, and it does not
+        compare it with the figures. The approximation can fall short of it,
+        as on 10,001 items in each group against a 0% baseline at 90% power,
+        where a plain winner comes up 95.0% of the time at the smallest
+        difference. Where a plain winner falls short at every difference it
+        says a plain winner has somewhat less power, and where one reaches a
+        power the approximation puts out of reach it says neither.
         """
         if self.paired:
             return (
@@ -5094,13 +5554,32 @@ class PowerResult:
                 "for one is not a promise for the other."
             )
         text = (
-            f" The power is for the pooled two-proportion z test. On 0/1 "
-            f"scores compare_independent builds its score interval from the "
-            f"same statistic, and at {_rate(1.0 - self.alpha)} confidence "
-            f"that interval clears zero exactly when the test rejects. It "
-            f"names a plain winner only when Fisher's exact test rejects as "
-            f"well, which happens less often."
+            f" The power is for the pooled two-proportion z test, on its "
+            f"normal approximation, and the test can reject more or less "
+            f"often than that approximation says. On 0/1 scores "
+            f"compare_independent builds its score interval from the same "
+            f"statistic, and at {_rate(1.0 - self.alpha)} confidence that "
+            f"interval clears zero exactly when the test rejects. It names a "
+            f"plain winner only when Fisher's exact test rejects as well, "
+            f"which happens less often."
         )
+        if self._plain_out_of_reach():
+            return text
+        # power.py imports this module, so its limit is fetched at call time.
+        from .power import _PLAIN_GROUPS
+
+        not_worked_out = (
+            " So these figures are the interval's. The chance of a plain "
+            "winner is not worked out "
+        )
+        if self.n % 2:
+            return text + not_worked_out + (
+                "here, since an odd total does not split into equal groups."
+            )
+        if self.n // 2 > _PLAIN_GROUPS:
+            return text + not_worked_out + (
+                f"above {_PLAIN_GROUPS:,} items in each group."
+            )
         if self.plain_winner_power is None:
             return text + (
                 " So these figures are the interval's, and a plain winner has "
@@ -5167,14 +5646,20 @@ _BORDERLINE_SIDES = {
     _BORDERLINE_AWAY: "away from",
 }
 
-# The judge finding on a judge that clears its line while a slice of fewer
-# than 30 items sits below its interval. It is a warning, and the report
+# The judge finding on a judge that clears its line while slices of fewer
+# than 30 items sit below its interval. It is a warning, and the report
 # summary reads the pass on the line it carries as it reads any other pass.
-_THIN_SLICE_TITLE = "The judge may come apart on a thin slice of the data"
+_THIN_SLICE_OPENING = "The judge may come apart on "
 
 
-@dataclass(frozen=True)
-class AuditConfig:
+def _thin_slice_title(count: int) -> str:
+    """The title of that finding for ``count`` thin slices."""
+    slices = "a thin slice" if count == 1 else f"{count} thin slices"
+    return f"{_THIN_SLICE_OPENING}{slices} of the data"
+
+
+@dataclass(frozen=True, eq=False)
+class AuditConfig(_Result):
     """What the audit is being asked to check, and what it may assume.
 
     Everything here has a default that suits a two-system pass-rate eval, so
@@ -5364,8 +5849,8 @@ class AuditConfig:
     judge_level: Optional[str] = None
 
 
-@dataclass(frozen=True)
-class Finding:
+@dataclass(frozen=True, eq=False)
+class Finding(_Result):
     """One thing the audit found, and what it means for the claim.
 
     ``severity`` is one of the three words in ``_SEVERITIES``. ``check``
@@ -5436,8 +5921,8 @@ class Finding:
         return self.summary()
 
 
-@dataclass(frozen=True)
-class SkippedCheck:
+@dataclass(frozen=True, eq=False)
+class SkippedCheck(_Result):
     """A check that could not run, and the data that would have let it.
 
     Silence about a check reads as a pass. Every check the audit knows how
@@ -5483,12 +5968,13 @@ def _passes_its_line(finding) -> bool:
     """Whether an agreement or judge finding is a pass on its line.
 
     Every info finding of the two checks is one. So is the judge warning on
-    a thin slice, which the audit gives only when the judge clears its
-    line. A warning that the data cannot show the line is cleared, or that
-    the interval sits below it, is never one.
+    thin slices, which the audit gives only when the judge clears its line.
+    A warning that the data cannot show the line is cleared, or that the
+    interval sits below it, is never one.
     """
     return finding.severity == "info" or (
-        finding.check == "judge" and finding.title == _THIN_SLICE_TITLE
+        finding.check == "judge"
+        and finding.title.startswith(_THIN_SLICE_OPENING)
     )
 
 
@@ -5519,8 +6005,8 @@ def _pass_low(finding) -> Optional[float]:
     return low
 
 
-@dataclass(frozen=True)
-class AuditReport:
+@dataclass(frozen=True, eq=False)
+class AuditReport(_Result):
     """Everything the audit found, ranked by what changes the decision.
 
     ``findings`` is sorted by severity first, so the report opens with what
@@ -5554,12 +6040,14 @@ class AuditReport:
     so when no check in the report gave an answer. It says the report has
     not tested the conclusion. A pass on a threshold set below 0.667 keeps
     that sentence, even with its whole interval below the floor, and the
-    summary then names the threshold and the floor. The judge warning on a
-    thin slice counts as such a pass. A judge pass beside slices of 30
-    items or more below the overall interval rests on the interval of each
-    of them as well. A warning that the
-    data cannot show the line is cleared, or that sits below it, is never
-    named as a pass. When no seed was set and some
+    summary then names the threshold and the floor. The judge warning on
+    thin slices is given only when the judge clears its line, so the summary
+    names the threshold and the floor there too. It is still a warning, so
+    with its whole interval below the floor it does not keep that sentence.
+    A judge pass beside slices of 30 items or more below the overall
+    interval rests on the interval of each of them as well. A warning that
+    the data cannot show the line is cleared, or that sits below it, is
+    never named as a pass. When no seed was set and some
     interval in the report came from resampling, it says once that those
     intervals can move slightly between runs.
     """
@@ -5641,7 +6129,6 @@ class AuditReport:
         to say it too, since the module summary in that detail tells the
         reader to fix the rubric.
         """
-        lines = (_ALPHA_FLOOR, _ALPHA_RELIABLE)
         passes = []
         for check, threshold, name in (
             ("agreement", self.config.agreement_threshold, "Rater agreement"),
@@ -5656,11 +6143,11 @@ class AuditReport:
                 if low is not None and not low > _ALPHA_FLOOR:
                     passes.append((name, threshold))
                     break
-        floor = _agree(_ALPHA_FLOOR, lines)
+        floor = _line_as_given(_ALPHA_FLOOR)
         if len(passes) == 1:
             name, threshold = passes[0]
             return (
-                f"{name} passes only against the {_agree(threshold, lines)} "
+                f"{name} passes only against the {_line_as_given(threshold)} "
                 f"line this report set, below the conventional floor of "
                 f"{floor}."
             )

@@ -29,8 +29,11 @@ fixture named "poor" really does land below the threshold.
 """
 
 import copy
+import dataclasses
 import decimal
 import fractions
+import importlib
+import itertools
 import math
 import re
 
@@ -12564,9 +12567,10 @@ def test_three_failing_slices_are_all_named_and_a_fixed_one_says_why():
 
 def test_a_thin_slice_beside_a_counted_pass_is_not_read_as_its_low():
     """Slice 'A' clears a line of 0.6 from above 0.667. A thin slice of 20
-    items also sits below the overall interval. With 'A' counted, the thin
-    slice is not read, so neither the finding nor the summary says the
-    pass rests on a line below the floor."""
+    items also sits below the overall interval, so the finding is the
+    warning on a thin slice. That slice is provisional and its interval is
+    not one the pass rests on, so the summary does not say the pass rests
+    on a line below the floor."""
     data = _judge_parts(_flipped("A", 600, 60), _flipped("thin", 20, 5),
                         _flipped("rest", 6000, 0))
     r = audit(judge=data, config={"seed": 0, "judge_threshold": 0.6})
@@ -12575,6 +12579,1482 @@ def test_a_thin_slice_beside_a_counted_pass_is_not_read_as_its_low():
     assert _counted_by_hand(f.result) == ["A"]
     assert t.loc["thin", "ci_high"] < f.result.ci_low
     assert t.loc["thin", "ci_low"] < 0.6 < 0.667 < t.loc["A", "ci_low"]
-    assert (f.severity, f.title) == ("info", JUDGE_CLEARS_SET_TITLE)
-    assert "Nothing to do here." in f.detail
+    # Changed in 0.7.0. This read as an info pass with nothing to do, which
+    # hid the thin slice only because 'A' was counted.
+    assert (f.severity, f.title) == ("warning", SLICE_PROVISIONAL)
+    assert "Nothing to do here" not in f.detail
     assert "passes only against" not in r.summary()
+
+
+# ==========================================================================
+# 0.7.0. A slice of fewer than 30 items below the overall interval is in the
+# judge finding whatever the larger slices do. Before, one larger slice that
+# sat below as well took it out. When that slice cleared the line the audit
+# read as a clean pass, where 0.6.0 gave a critical finding.
+# ==========================================================================
+
+SEVERAL_THIN = "The judge may come apart on {} thin slices of the data"
+
+
+def _thin_by_hand(result):
+    """The slices of fewer than 30 items below the overall interval, lowest
+    figure first, read from by_slice directly."""
+    t = result.by_slice
+    top = t["ci_high"].where(t["ci_high"].notna(), t["agreement"])
+    thin = t[(t["n_items"] < 30) & (top < result.ci_low)]
+    return list(thin.sort_values("agreement", kind="stable")["slice"])
+
+
+def _label_more(*names):
+    """The request the finding ends on for thin slices, by hand."""
+    quoted = [repr(name) for name in names[:3]]
+    if len(names) == 1:
+        return (
+            f"Have humans label more items from slice {quoted[0]} before any "
+            f"ranking leans on it."
+        )
+    last = f"{len(names) - 3} more" if len(names) > 3 else quoted.pop()
+    return (
+        f"Have humans label more items from slices {', '.join(quoted)} and "
+        f"{last} before any ranking leans on them."
+    )
+
+
+@pytest.mark.parametrize("a_wrong", [0, 20, 40, 60])
+def test_a_larger_slice_that_clears_the_line_never_hides_a_thin_one(a_wrong):
+    """With 'A' as good as the rest, the thin slice 'T' gave a warning.
+    Making 'A' worse took 'T' out of the finding and left a clean pass."""
+    data = _judge_parts(_flipped("A", 600, a_wrong), _flipped("T", 20, 5),
+                        _flipped("rest", 6000, 0))
+    r = audit(judge=data, config={"seed": 0, "judge_threshold": 0.7})
+    f = _one(r, "judge")
+    t = f.result.by_slice.set_index("slice")
+    counted = _counted_by_hand(f.result)
+    assert counted == (["A"] if a_wrong else [])
+    assert _thin_by_hand(f.result) == ["T"]
+    assert t.loc["T", "ci_low"] < 0.7
+    assert (f.severity, f.answered, f.title) == (
+        "warning", True, SLICE_PROVISIONAL
+    )
+    assert f.detail.startswith(
+        "The interval on the judge's agreement with the humans sits wholly "
+        "above the 0.700 this report is holding it to, and a thin slice of "
+        "the data sits wholly below that interval. "
+    )
+    assert f.detail.endswith(
+        " This finding is provisional, since it rests on a slice that thin. "
+        + _label_more("T")
+    )
+    assert "Nothing to do here" not in f.detail
+    if counted:
+        assert (
+            f"Slice 'T' agrees at {_fmt(t.loc['T', 'agreement'])} on 20 "
+            f"items, below the overall interval, and its own interval runs "
+            f"from {_fmt(t.loc['T', 'ci_low'])} to "
+            f"{_fmt(t.loc['T', 'ci_high'])}."
+        ) in f.detail
+        assert (
+            f"Slice 'A' trails the rest of the data, and its own interval "
+            f"starts at {_fmt(t.loc['A', 'ci_low'])}, above that line too."
+        ) in f.detail
+    assert r.summary().startswith("No critical findings. 1 warning")
+
+
+def test_a_critical_slice_never_hides_a_thin_one():
+    """Slice 'B' crosses the line on 50 items and the finding is critical.
+    Slice 'T' has a higher figure on 20 items and nothing named it."""
+    data = _judge_parts(_flipped("B", 50, 20), _flipped("T", 20, 4),
+                        _flipped("rest", 6000, 0))
+    f = _one(audit(judge=data, config={"seed": 0, "judge_threshold": 0.7}),
+             "judge")
+    t = f.result.by_slice.set_index("slice")
+    assert _counted_by_hand(f.result) == ["B"]
+    assert _thin_by_hand(f.result) == ["T"]
+    assert t.loc["B", "agreement"] < t.loc["T", "agreement"]
+    assert (f.severity, f.title) == ("critical", SLICE_CRITICAL)
+    assert "Any ranking that leans on slice 'B' is unsupported" in f.detail
+    assert (
+        f"Slice 'T' agrees at {_fmt(t.loc['T', 'agreement'])} on 20 items, "
+        f"below the overall interval, and its own interval runs from "
+        f"{_fmt(t.loc['T', 'ci_low'])} to {_fmt(t.loc['T', 'ci_high'])}."
+    ) in f.detail
+    assert f.detail.endswith(
+        " Slice 'T' holds fewer than 30 items, so what this finding says of "
+        "it is provisional. " + _label_more("T")
+    )
+
+
+def test_a_thin_slice_below_a_judge_that_falls_short_gets_the_same_request():
+    data = _judge_parts(
+        ("most", 400, 0.75), ("tiny", ["fail"] * 12, ["pass"] * 12)
+    )
+    f = _one(audit(judge=data, config={"seed": 0}), "judge")
+    assert _thin_by_hand(f.result) == ["tiny"]
+    assert (f.severity, f.title) == ("warning", JUDGE_BELOW_TITLE)
+    assert f.detail.endswith(" " + _label_more("tiny"))
+
+
+@pytest.mark.parametrize("counted", [False, True], ids=["alone", "beside-A"])
+@pytest.mark.parametrize("count", [2, 3, 5])
+def test_several_thin_slices_are_named_lowest_first_and_counted(count,
+                                                                counted):
+    """Up to three are named and the rest are counted, as with the slices
+    of 30 items or more, and the title gives the count."""
+    wrong = {"p": 8, "q": 5, "r": 7, "s": 4, "u": 6}
+    names = list(wrong)[:count]
+    data = _judge_parts(
+        *[_flipped(name, 20, wrong[name]) for name in names],
+        _flipped("A", 600, 40 if counted else 0), _flipped("rest", 6000, 0),
+    )
+    r = audit(judge=data, config={"seed": 0, "judge_threshold": 0.7})
+    f = _one(r, "judge")
+    order = sorted(names, key=lambda name: -wrong[name])
+    assert _thin_by_hand(f.result) == order
+    assert _counted_by_hand(f.result) == (["A"] if counted else [])
+    assert (f.severity, f.title) == ("warning", SEVERAL_THIN.format(count))
+    assert (
+        f"and {count} thin slices of the data sit wholly below that interval."
+    ) in f.detail
+    assert f.detail.endswith(
+        " This finding is provisional, since it rests on slices that thin. "
+        + _label_more(*order)
+    )
+    for name in order[:3]:
+        assert f"lice {name!r} agrees at" in f.detail
+    for name in order[3:]:
+        assert repr(name) not in f.detail
+
+
+def _built_slices(*rows):
+    """By hand. An overall interval of 0.9 to 0.95 and slices given as
+    (name, items, figure, low, high). A low of None is a slice read as
+    fixed, which has no interval."""
+    from evalaudit._types import _NOTE_SLICE_IDENTICAL
+
+    table = pd.DataFrame({
+        "slice": [row[0] for row in rows],
+        "n_items": [row[1] for row in rows],
+        "agreement": [row[2] for row in rows],
+        "ci_low": [math.nan if row[3] is None else row[3] for row in rows],
+        "ci_high": [math.nan if row[3] is None else row[4] for row in rows],
+        "accuracy": [0.9] * len(rows),
+        "note": ["" if row[3] is not None else _NOTE_SLICE_IDENTICAL
+                 for row in rows],
+    })
+    return JudgeValidation(
+        agreement=0.93, ci_low=0.9, ci_high=0.95, accuracy=0.96,
+        n_items=int(table["n_items"].sum()), n_dropped=0, level="nominal",
+        by_slice=table, n_boot=1000, n_boot_usable=1000,
+    )
+
+
+def _finding_on(monkeypatch, result, threshold=0.7, **overall):
+    """The judge finding audit gives on a result built by hand."""
+    module = importlib.import_module("evalaudit.audit")
+    result = dataclasses.replace(result, **overall)
+    monkeypatch.setattr(
+        module, "judge_validation", lambda *args, **kwargs: result
+    )
+    return module._judge_finding(
+        {"human": [0, 1], "judge": [0, 1]},
+        AuditConfig(judge_threshold=threshold),
+    )
+
+
+LARGE_ROWS = {
+    "not below": ("A", 600, 0.92, 0.88, 0.96),
+    "clears": ("A", 600, 0.80, 0.75, 0.85),
+    "clears, lowest": ("A", 600, 0.74, 0.72, 0.76),
+    "crosses": ("A", 60, 0.70, 0.55, 0.85),
+    "falls short": ("A", 60, 0.10, -0.1, 0.30),
+    "fixed": ("A", 60, -0.9, None, None),
+}
+
+
+@pytest.mark.parametrize("overall", [
+    {}, {"agreement": 0.65, "ci_low": 0.62, "ci_high": 0.69},
+    {"agreement": 0.68, "ci_low": 0.62, "ci_high": 0.75},
+    {"agreement": 0.65, "ci_low": 0.65, "ci_high": 0.65},
+    {"agreement": 0.9, "ci_low": 0.9, "ci_high": 0.9},
+], ids=["clears", "below", "runs-both-sides", "no-width-below",
+        "no-width-above"])
+@pytest.mark.parametrize("large", LARGE_ROWS.values(), ids=list(LARGE_ROWS))
+def test_what_is_said_of_a_thin_slice_never_depends_on_a_larger_one(
+        monkeypatch, large, overall):
+    """The request for more labels is the same whether slice 'A' is above
+    the bound, clears the line, crosses it, falls short or is fixed, and
+    wherever the whole eval sits against the line."""
+    built = _built_slices(
+        ("T", 20, 0.4, 0.2, 0.6), ("U", 12, -0.8, None, None), large,
+        ("rest", 5000, 0.99, 0.97, 1.0),
+    )
+    f = _finding_on(monkeypatch, built, **overall)
+    assert _thin_by_hand(f.result) == ["U", "T"]
+    assert f.severity in ("warning", "critical")
+    assert f.detail.endswith(" " + _label_more("U", "T"))
+    if overall.get("ci_low") != 0.9:
+        # No data gives an interval with no width above every slice, and
+        # that finding gives no figure for a slice.
+        assert "Slice 'U' agrees at -0.800 on 12 items" in f.detail
+
+
+def test_the_order_of_the_slices_changes_nothing_the_finding_says(
+        monkeypatch):
+    """Two thin and two larger slices and the rest, in all 120 orders."""
+    rows = [
+        ("T", 20, 0.4, 0.2, 0.6), ("U", 12, 0.5, 0.3, 0.7),
+        ("A", 600, 0.80, 0.75, 0.85), ("B", 60, 0.76, 0.72, 0.8),
+        ("rest", 5000, 0.99, 0.97, 1.0),
+    ]
+    for third, severity in ((rows[3], "warning"),
+                            (("B", 60, 0.76, 0.6, 0.8), "critical")):
+        rows[3] = third
+        said = {
+            (f.severity, f.title, f.detail)
+            for order in itertools.permutations(rows)
+            for f in [_finding_on(monkeypatch, _built_slices(*order))]
+        }
+        assert len(said) == 1
+        ((found, _, detail),) = said
+        assert found == severity
+        assert detail.endswith(" " + _label_more("T", "U"))
+
+
+def test_a_larger_slice_is_called_the_lowest_only_when_it_is(monkeypatch):
+    """Slice 'A' clears the line and is the one worst_slice names, since it
+    holds 30 items. Slice 'T' has a lower figure on 20, so the finding does
+    not say that 'A' has the lowest."""
+    large = [("A", 600, 0.74, 0.72, 0.76), ("B", 60, 0.75, 0.6, 0.85),
+             ("rest", 5000, 0.99, 0.97, 1.0)]
+    f = _finding_on(monkeypatch, _built_slices(*large))
+    assert (
+        "Slice 'A' has the lowest figure, and its own interval starts at "
+        "0.720, above the line."
+    ) in f.detail
+    f = _finding_on(
+        monkeypatch, _built_slices(("T", 20, 0.4, 0.2, 0.6), *large)
+    )
+    assert (f.severity, f.title) == ("critical", SLICE_CRITICAL)
+    assert "has the lowest figure" not in f.detail
+    assert (
+        "Slice 'A' sits below the overall interval too, and its own interval "
+        "starts at 0.720, above the line."
+    ) in f.detail
+
+
+def test_a_fixed_thin_slice_beside_a_larger_one_says_why(monkeypatch):
+    f = _finding_on(monkeypatch, _built_slices(
+        ("U", 12, 0.5, None, None), ("A", 600, 0.80, 0.75, 0.85),
+        ("rest", 5000, 0.99, 0.97, 1.0),
+    ))
+    assert (f.severity, f.title) == ("warning", SLICE_PROVISIONAL)
+    assert (
+        "Slice 'U' agrees at 0.500 on 12 items, below the overall interval. "
+        "Every item in it carries the same two labels, so no resample can "
+        "move that figure and it has no interval."
+    ) in f.detail
+
+
+def test_the_module_summary_counts_a_thin_slice_above_the_one_it_names():
+    """The summary passed over a thin slice with a lower figure in words,
+    and said nothing of one with a higher figure that sits below too."""
+    large = [("A", 60, 0.3, 0.1, 0.5), ("rest", 5000, 0.99, 0.97, 1.0)]
+    one = _built_slices(*large, ("T", 20, 0.4, 0.2, 0.6))
+    assert (
+        " Slice 'T' sits below that bound as well on 20 items, fewer than the "
+        "30 a slice needs before it is named."
+    ) in one.summary()
+    two = _built_slices(*large, ("T", 20, 0.4, 0.2, 0.6),
+                        ("U", 12, 0.5, 0.3, 0.7))
+    assert (
+        " 2 slices of fewer than 30 items sit below that bound as well."
+    ) in two.summary()
+    lower = _built_slices(*large, ("T", 20, 0.2, 0.0, 0.4),
+                          ("U", 12, 0.5, 0.3, 0.7))
+    assert (
+        " Slice 'U' sits below that bound as well on 12 items, fewer than the "
+        "30 a slice needs before it is named. Slice 'T' has a lower figure, "
+        "0.200 on 20 items, and was passed over because it holds fewer than "
+        "30 items."
+    ) in lower.summary()
+    above = _built_slices(*large, ("T", 20, 0.95, 0.8, 1.0))
+    assert "'T'" not in above.summary()
+
+
+def test_several_thin_slices_on_a_low_line_are_named_in_the_summary():
+    """The report summary reads the finding as a pass on the line it set,
+    as it does with one thin slice."""
+    data = _judge_parts(("a", 200, 0.9), ("b", 200, 0.9),
+                        ("thin", 20, 0.25), ("thinner", 20, 0.2))
+    r = audit(judge=data, config={"seed": 0, "judge_threshold": 0.5})
+    f = _one(r, "judge")
+    assert 0.5 < f.result.ci_low < 0.667
+    assert (f.severity, f.title) == ("warning", SEVERAL_THIN.format(2))
+    assert r.summary().count(JUDGE_ONLY_AGAINST.format(line="0.500")) == 1
+
+
+# ==========================================================================
+# 0.7.0. The borderline finding names the test that disagreed. A winner on
+# 0/1 scores is held to the method's own test and to an exact test, and the
+# finding used to name one of them whichever had parted from the interval.
+# ==========================================================================
+
+OWN_TESTS = {
+    (True, "mcnemar"): ("McNemar's test", "McNemar's test"),
+    (True, "bootstrap"): (
+        "the bootstrap p-value read from the same resamples",
+        "The bootstrap test on the same resamples",
+    ),
+    (True, "wilcoxon"): ("the signed-rank test", "The signed-rank test"),
+    (False, "score"): (
+        "the pooled two-proportion z test", "The pooled two-proportion z test"
+    ),
+    (False, "bootstrap"): (
+        "the bootstrap p-value read from the same resamples",
+        "The bootstrap test on the same resamples",
+    ),
+    (False, "t"): ("Welch's t test", "Welch's t test"),
+}
+EXACT_TESTS = {
+    (True, "bootstrap"): "McNemar's exact test",
+    (False, "score"): "Fisher's exact test",
+    (False, "bootstrap"): "Fisher's exact test",
+}
+
+
+def _borderline_detail(design, p_value, exact, binary, low=0.01):
+    paired, method = design
+    comparison = ComparisonResult(
+        difference=0.2, ci_low=low, ci_high=0.39, p_value=p_value, n=60,
+        method=method, binary=binary, paired=paired, exact_p_value=exact,
+    )
+    f = _compare_finding(comparison, dict.fromkeys(["new", "old"]),
+                         AuditConfig(paired=paired))
+    assert (f.severity, f.title) == ("critical", BORDERLINE_TITLE)
+    return f.detail
+
+
+@pytest.mark.parametrize("low, p_value", [(0.01, 0.06), (-0.01, 0.04)],
+                         ids=["interval-alone", "test-alone"])
+@pytest.mark.parametrize("exact", [None, 0.01, 0.2])
+@pytest.mark.parametrize("design", OWN_TESTS, ids=str)
+def test_a_borderline_finding_names_the_methods_own_test(design, exact, low,
+                                                         p_value):
+    """The method's own test and its interval part, so that is the test
+    named, whatever the exact test beside them says."""
+    lead, summary = OWN_TESTS[design]
+    detail = _borderline_detail(
+        design, p_value, exact, design in EXACT_TESTS, low
+    )
+    assert f" and its test is {lead}, two procedures" in detail
+    assert f" {summary} gives p=" in detail
+    assert "exact test" not in detail
+
+
+@pytest.mark.parametrize("design", EXACT_TESTS, ids=str)
+def test_a_borderline_finding_names_the_exact_test_that_disagreed(design):
+    """The interval and the method's own test both name a winner, and the
+    exact test on the same scores does not reject."""
+    detail = _borderline_detail(design, 0.03, 0.2, True)
+    assert f" and its test is {EXACT_TESTS[design]}, two procedures" in detail
+    assert f" {EXACT_TESTS[design]} gives p=0.2000" in detail
+    assert OWN_TESTS[design][0] not in detail
+
+
+def test_the_borderline_lead_and_summary_name_one_test_on_real_scores():
+    """The same rule on results the compare functions give."""
+    from evalaudit import compare_independent, compare_paired
+
+    for comparison, test in (
+        (compare_independent([1] * 4, [1, 0, 0, 0], method="bootstrap",
+                             seed=0), "Fisher's exact test"),
+        (compare_independent([1, 1, 0, 0], [0] * 12), "Fisher's exact test"),
+        (compare_paired([1] * 6 + [0], [0] * 6 + [1], method="bootstrap",
+                        seed=0), "McNemar's exact test"),
+    ):
+        f = _compare_finding(comparison, dict.fromkeys(["new", "old"]),
+                             AuditConfig(paired=comparison.paired))
+        assert f.title == BORDERLINE_TITLE
+        assert f" and its test is {test}, two procedures" in f.detail
+        assert f" {test} gives p=" in f.detail
+
+
+# ==========================================================================
+# 0.7.0. None for a judge key is the same as leaving the key out.
+# ==========================================================================
+
+_JUDGE_PARTS = {
+    "human": [0, 1, 0, 1, 1, 0] * 10,
+    "judge": [0, 1, 0, 1, 1, 1] * 10,
+    "slices": ["s1", "s2"] * 30,
+    "preferences": [0, 1, 1, 0, 1, 0] * 10,
+    "lengths": [(100 + 7 * i % 90, 90 + 5 * i % 70) for i in range(60)],
+    "human_preferences": [0, 1, 0, 0, 1, 1] * 10,
+}
+
+
+def _said(judge):
+    r = audit(judge=judge, config={"seed": 0})
+    return (
+        [(f.check, f.severity, f.title, f.detail) for f in r.findings],
+        r.not_run, r.summary(),
+    )
+
+
+@pytest.mark.parametrize("given", [
+    given for size in range(1, 6)
+    for given in itertools.combinations(_JUDGE_PARTS, size)
+], ids="+".join)
+def test_a_judge_key_set_to_none_reads_as_not_given(given):
+    """Every mix of the six keys, with the rest left out and set to None.
+    A key set to None used to count as given for some keys, so the reason
+    said the mapping had human labels where it had none."""
+    left_out = {key: _JUDGE_PARTS[key] for key in given}
+    as_none = {key: left_out.get(key) for key in _JUDGE_PARTS}
+    assert _said(as_none) == _said(left_out)
+
+
+@pytest.mark.parametrize("key", _JUDGE_PARTS)
+def test_a_lone_judge_key_set_to_none_names_no_data(key):
+    """A mapping of nothing but None has no data for either check. It still
+    gives the report 0.6.0 gave for slices set to None."""
+    r = audit(judge={key: None}, config={"seed": 0})
+    assert r.findings == ()
+    assert _reason(r, "judge").startswith("No judge labels supplied.")
+    assert _reason(r, "length").startswith(
+        "No judge preferences and lengths supplied."
+    )
+    assert not any(s.had_data for s in r.not_run)
+
+
+@pytest.mark.parametrize("given, missing", [
+    ({"human": [0, 1] * 5, "judge": None},
+     "The judge mapping has human labels and no judge labels."),
+    ({"human": None, "judge": [0, 1] * 5},
+     "The judge mapping has judge labels and no human labels."),
+    ({"preferences": [0, 1] * 5, "lengths": None},
+     "The judge mapping has preferences and no lengths."),
+    ({"preferences": None, "lengths": [(1, 2)] * 10},
+     "The judge mapping has lengths and no preferences."),
+], ids=["judge", "human", "lengths", "preferences"])
+def test_a_half_whose_partner_is_none_names_the_missing_half(given, missing):
+    r = audit(judge=given, config={"seed": 0})
+    check = "judge" if "human" in given else "length"
+    (skipped,) = [s for s in r.not_run if s.check == check]
+    assert skipped.reason.startswith(missing)
+    assert skipped.had_data is False
+    assert not r.findings
+
+
+def test_an_empty_judge_mapping_is_still_refused():
+    with pytest.raises(ValueError, match="audit needs at least one of"):
+        audit(judge={})
+
+
+# ==========================================================================
+# 0.7.0. A slice with a figure below the overall interval and no interval of
+# its own stays in the judge finding whichever other slices sit below. Before,
+# one that did took it out, or left it as part of a count with no name.
+# ==========================================================================
+
+def _missed_fails(name="U"):
+    """40 items. The humans failed 2 and the judge passed all 40, so the
+    figure is -0.013 and too many resamples hold no fail for an interval."""
+    return name, [0] * 2 + [1] * 38, [1] * 40
+
+
+UNPLACED_U = (
+    " Slice 'U' agrees at -0.013 on 40 items and has no interval to place it "
+    "with."
+)
+
+
+@pytest.mark.parametrize("beside, severity, said", [
+    ([], "info", UNPLACED_U),
+    ([("A", 60, 40)], "critical", UNPLACED_U),
+    ([("T", 20, 16)], "warning", UNPLACED_U),
+    ([("A", 60, 40), ("T", 20, 16)], "critical", UNPLACED_U),
+    # Slice 'C' clears the line and has a higher figure than 'U'.
+    ([("C", 600, 60)], "info",
+     " Slice 'U' has a lower figure, -0.013 on 40 items, and was passed over "
+     "because it has no interval."),
+    # The module summary counts 'U' with 'T' here, so the lead names it.
+    ([("C", 600, 60), ("T", 20, 16)], "warning",
+     " Slice 'U' has a figure below the overall interval, -0.013 on 40 "
+     "items, and no interval of its own."),
+], ids=["alone", "beside-A", "beside-T", "beside-A-and-T", "beside-C",
+        "beside-C-and-T"])
+def test_a_slice_with_no_interval_never_drops_out_of_the_finding(
+        beside, severity, said):
+    data = _judge_parts(_missed_fails(), *[_flipped(*part) for part in beside],
+                        _flipped("rest", 3000, 0))
+    f = _one(audit(judge=data, config={"seed": 0, "judge_threshold": 0.7}),
+             "judge")
+    u = f.result.by_slice.set_index("slice").loc["U"]
+    assert _fmt(u["agreement"]) == "-0.013" and math.isnan(u["ci_high"])
+    assert f.severity == severity
+    assert f.detail.count(said) == 1
+    assert f.detail.count("Slice 'U'") == 1
+
+
+@pytest.mark.parametrize("large", [None, ("A", 60, 40), ("C", 600, 60)],
+                         ids=["alone", "beside-A", "beside-C"])
+@pytest.mark.parametrize("count", [2, 3, 5])
+def test_several_slices_with_no_interval_are_named_lowest_first(count, large):
+    """The module summary only counts them, and the report holds no table of
+    slices, so the lead names up to three."""
+    # Two missed fails in n items give a figure of -1 / (2n - 2), which is
+    # lower for a smaller slice.
+    sizes = {"p": 80, "q": 60, "r": 100, "s": 50, "u": 120}
+    names = list(sizes)[:count]
+    data = _judge_parts(
+        *[(name, [0] * 2 + [1] * (sizes[name] - 2), [1] * sizes[name])
+          for name in names],
+        *([_flipped(*large)] if large else []), _flipped("rest", 3000, 0),
+    )
+    f = _one(audit(judge=data, config={"seed": 0, "judge_threshold": 0.7}),
+             "judge")
+    t = f.result.by_slice.set_index("slice")
+    order = sorted(names, key=sizes.get)
+    figures = [t.loc[name, "agreement"] for name in order]
+    assert figures == pytest.approx([-1 / (2 * sizes[n] - 2) for n in order])
+    assert all(math.isnan(t.loc[name, "ci_high"]) for name in order)
+    quoted = [repr(name) for name in order[:3]]
+    last = f"{count - 3} more" if count > 3 else quoted.pop()
+    assert f.severity == (
+        "critical" if large and large[0] == "A" else "info"
+    )
+    lead = f.detail.split("Judge and human agree")[0]
+    assert (
+        f" Slices {', '.join(quoted)} and {last} have figures below the "
+        f"overall interval and no interval of their own. The lowest is "
+        f"{_fmt(figures[0])}, on slice {order[0]!r}."
+    ) in lead
+    for name in order[3:]:
+        assert f"{name!r}" not in f.detail
+
+
+def test_slices_with_no_interval_are_named_wherever_the_whole_eval_sits(
+        monkeypatch):
+    """By hand. The same sentence beside a pass, a warning on the line and a
+    critical finding."""
+    def built(*extra):
+        r = _built_slices(
+            ("V", 40, 0.3, None, None), ("W", 25, 0.2, None, None), *extra,
+            ("rest", 5000, 0.99, 0.97, 1.0),
+        )
+        return dataclasses.replace(r, by_slice=r.by_slice.assign(note=""))
+
+    said = (
+        " Slices 'W' and 'V' have figures below the overall interval and no "
+        "interval of their own. The lowest is 0.200, on slice 'W'."
+    )
+    for threshold, severity in ((0.7, "info"), (0.92, "warning"),
+                                (0.99, "warning")):
+        f = _finding_on(monkeypatch, built(), threshold)
+        assert (f.severity, f.detail.count(said)) == (severity, 1), threshold
+    for row, severity in ((("A", 60, 0.1, -0.1, 0.3), "critical"),
+                          (("A", 600, 0.80, 0.75, 0.85), "info"),
+                          (("T", 20, 0.1, -0.1, 0.3), "warning")):
+        f = _finding_on(monkeypatch, built(row))
+        assert (f.severity, f.detail.count(said)) == (severity, 1), row
+    # A figure a hair under the overall lower bound of 0.9 never prints as it.
+    near = built()
+    near = dataclasses.replace(near, by_slice=near.by_slice.assign(
+        agreement=[0.89997, 0.89996, 0.99]
+    ))
+    assert (
+        "The lowest is 0.89996, on slice 'W'."
+    ) in _finding_on(monkeypatch, near).detail
+
+
+# ==========================================================================
+# 0.7.0. A finding that reads a slice against the line gives both ends of
+# that slice's interval. The one the module summary describes had only its
+# figure and the top of its interval, which could both sit above a line the
+# finding said it does not clear.
+# ==========================================================================
+
+def _own_interval(result, name):
+    row = result.by_slice.set_index("slice").loc[name]
+    return (
+        f" The interval on slice {name!r} runs from {_fmt(row['ci_low'])} to "
+        f"{_fmt(row['ci_high'])}."
+    )
+
+
+@pytest.mark.parametrize("wrong", [8, 40], ids=["crosses", "wholly-below"])
+def test_the_critical_finding_gives_the_interval_it_reads(wrong):
+    """Slice 'hard' has 60 items. With 8 wrong it agrees at 0.736 with an
+    interval up to 0.899, both above 0.667, and starts at 0.537."""
+    data = _judge_parts(_flipped("hard", 60, wrong), _flipped("rest", 3000, 0))
+    f = _one(audit(judge=data, config={"seed": 0}), "judge")
+    hard = f.result.by_slice.set_index("slice").loc["hard"]
+    if wrong == 8:
+        assert hard["ci_low"] < 0.667 < hard["agreement"] < hard["ci_high"]
+    assert (f.severity, f.title) == ("critical", SLICE_CRITICAL)
+    lead = f.detail.split("Judge and human agree")[0]
+    assert (
+        "and slice 'hard' does not clear that line."
+        + _own_interval(f.result, "hard")
+    ) in lead
+
+
+def test_the_critical_finding_gives_every_interval_it_reads():
+    """The three slices named, the lowest one included."""
+    data = _judge_parts(*[_flipped(name, 40, wrong) for name, wrong in
+                          FIVE_SHORT], _flipped("rest", 2000, 0))
+    f = _one(audit(judge=data, config={"seed": 0, "judge_threshold": 0.7}),
+             "judge")
+    t = f.result.by_slice.set_index("slice")
+    assert _own_interval(f.result, "y") in f.detail
+    for name in ("w", "x"):
+        assert (
+            f"Slice {name!r} agrees at {_fmt(t.loc[name, 'agreement'])} on 40 "
+            f"items, below the overall interval, and its own interval runs "
+            f"from {_fmt(t.loc[name, 'ci_low'])} to "
+            f"{_fmt(t.loc[name, 'ci_high'])}."
+        ) in f.detail
+
+
+@pytest.mark.parametrize("line", [0.3, 0.7])
+def test_the_thin_slice_warning_gives_the_interval_of_the_lowest_one(line):
+    """Slice 'T' has 29 items and 4 wrong. Its interval of 0.452 to 0.932
+    sits wholly above a line of 0.3 and crosses 0.7."""
+    data = _judge_parts(_flipped("T", 29, 4), _flipped("rest", 3000, 0))
+    f = _one(audit(judge=data, config={"seed": 0, "judge_threshold": line}),
+             "judge")
+    row = f.result.by_slice.set_index("slice").loc["T"]
+    assert 0.3 < row["ci_low"] < 0.7 < row["ci_high"] < f.result.ci_low
+    assert (f.severity, f.title) == ("warning", SLICE_PROVISIONAL)
+    lead = f.detail.split("Judge and human agree")[0]
+    assert _own_interval(f.result, "T") in lead
+
+
+def test_a_slice_interval_is_not_given_twice(monkeypatch):
+    """A slice with no interval has none to give, and one that clears the
+    line has its start given already."""
+    fixed = _finding_on(monkeypatch, _built_slices(
+        ("F", 60, -0.9, None, None), ("rest", 5000, 0.99, 0.97, 1.0),
+    ))
+    assert fixed.severity == "critical"
+    assert "The interval on slice" not in fixed.detail
+    clears = _finding_on(monkeypatch, _built_slices(
+        ("A", 600, 0.74, 0.72, 0.76), ("B", 60, 0.75, 0.6, 0.85),
+        ("rest", 5000, 0.99, 0.97, 1.0),
+    ))
+    assert clears.severity == "critical"
+    assert "The interval on slice" not in clears.detail
+    assert "its own interval starts at 0.720" in clears.detail
+
+
+def test_a_slice_interval_with_no_width_says_why_it_clears_nothing(
+        monkeypatch):
+    """By hand. Both slices sit above 0.7 with an interval of no width. The
+    finding is critical because that measures no sampling error, and it gave
+    two figures above the line and no reason."""
+    f = _finding_on(monkeypatch, _built_slices(
+        ("A", 60, 0.75, 0.75, 0.75), ("B", 60, 0.8, 0.8, 0.8),
+        ("rest", 5000, 0.99, 0.97, 1.0),
+    ))
+    assert (f.severity, f.title) == (
+        "critical", "The judge comes apart on 2 slices of the data"
+    )
+    none = " That interval has no width, so it measures no sampling error."
+    assert (
+        " The interval on slice 'A' runs from 0.750 to 0.750." + none
+        + " Slice 'B' agrees at 0.800 on 60 items, below the overall "
+        "interval, and its own interval runs from 0.800 to 0.800." + none
+    ) in f.detail
+
+
+def test_a_slice_interval_never_prints_as_a_bound_it_misses(monkeypatch):
+    """The slice tops out a hair under the overall lower bound of 0.9 and
+    starts a hair under the line of 0.7."""
+    f = _finding_on(monkeypatch, _built_slices(
+        ("A", 60, 0.8, 0.69996, 0.89996), ("rest", 5000, 0.99, 0.97, 1.0),
+    ))
+    assert (
+        " The interval on slice 'A' runs from 0.69996 to 0.89996."
+    ) in f.detail
+
+
+# ==========================================================================
+# 0.7.0. The note on a line set away from 0.667 says what the title and
+# severity rest on. It said they read the interval against the line in the
+# warning on a thin slice, which comes from the slice, in a pass that reads
+# the exact bound, and where there is no interval at all.
+# ==========================================================================
+
+READS_THE_INTERVAL = (
+    " The summary that follows reads the interval against the conventional "
+    "lines."
+)
+READS_IT_HERE = (
+    " The title and severity here read it against the line this report set."
+)
+
+
+@pytest.mark.parametrize("line", [0.3, 0.5, 0.7, 0.9])
+@pytest.mark.parametrize("count", [1, 2])
+def test_the_thin_slice_note_says_the_slice_decides(line, count):
+    """The judge clears all four lines and the warning is the same at each."""
+    data = _judge_parts(*[_flipped(name, 20, 5) for name in "TU"[:count]],
+                        _flipped("rest", 3000, 0))
+    f = _one(audit(judge=data, config={"seed": 0, "judge_threshold": line}),
+             "judge")
+    assert f.severity == "warning" and f.result.ci_low > 0.9
+    slices = "slice" if count == 1 else "slices"
+    assert (
+        READS_THE_INTERVAL + f" This finding reads it against the line this "
+        f"report set, and takes its title and severity from the thin {slices} "
+        f"below it."
+    ) in f.detail
+    assert READS_IT_HERE not in f.detail
+
+
+def test_the_thin_slice_warning_says_when_an_end_prints_as_the_line(
+        monkeypatch):
+    """By hand. The whole eval clears a line of 0.9 at 0.90004, which the
+    module summary prints as 0.900."""
+    f = _finding_on(monkeypatch, _built_slices(
+        ("T", 20, 0.4, 0.2, 0.6), ("rest", 5000, 0.99, 0.97, 1.0),
+    ), threshold=0.9, ci_low=0.90004)
+    assert (f.severity, f.title) == ("warning", SLICE_PROVISIONAL)
+    assert (
+        " The lower end of the interval is 0.90004, just above the line. The "
+        "summary that follows prints it as 0.900."
+    ) in f.detail
+
+
+def _matching_judge(n=100):
+    labels = [i % 2 for i in range(n)]
+    return {"human": labels, "judge": list(labels)}
+
+
+def _matching_ratings(n=100):
+    return pd.DataFrame({
+        "item_id": [i for i in range(n) for _ in range(2)],
+        "rater_id": ["ana", "raj"] * n,
+        "rating": [i % 2 for i in range(n) for _ in range(2)],
+    })
+
+
+@pytest.mark.parametrize("check, line", [
+    ("judge", 0.5), ("judge", 0.8), ("agreement", 0.5), ("agreement", 0.8),
+])
+def test_a_pass_on_the_exact_bound_says_the_bound_decides(check, line):
+    """100 items that all match. The interval is 1.000 to 1.000, the summary
+    places the estimate, and the pass reads the exact bound."""
+    given = (
+        {"judge": _matching_judge()} if check == "judge"
+        else {"ratings": _matching_ratings()}
+    )
+    f = _one(audit(**given, config={"seed": 0, f"{check}_threshold": line}),
+             check)
+    assert f.severity == "info" and f.lower_bound > line
+    assert "The point estimate sits above 0.800" in f.result.summary()
+    assert (
+        " The summary that follows reads the point estimate against the "
+        "conventional lines. The title and severity here read the exact "
+        "bound against the line this report set."
+    ) in f.detail
+    assert READS_IT_HERE not in f.detail
+
+
+def test_a_bound_pass_with_no_interval_says_there_is_none():
+    """Two fails in 100 matching items leave over a tenth of the resamples
+    with one label, so there is no interval and the bound is read."""
+    labels = [0] * 2 + [1] * 98
+    f = _one(audit(judge={"human": labels, "judge": list(labels)},
+                   config={"seed": 0, "judge_threshold": 0.05}), "judge")
+    assert not f.result.has_interval
+    assert f.severity == "info" and f.lower_bound > 0.05
+    assert (
+        " The summary that follows has no interval to read against the "
+        "conventional lines. The title and severity here read the exact "
+        "bound against the line this report set."
+    ) in f.detail
+
+
+@pytest.mark.parametrize("check", ["judge", "agreement"])
+def test_a_finding_with_no_interval_does_not_say_one_is_read(
+        check, judge_good, ratings_good):
+    given = (
+        {"judge": judge_good} if check == "judge"
+        else {"ratings": ratings_good}
+    )
+    f = _one(audit(**given, config={
+        "seed": 1, "n_boot": 0, f"{check}_threshold": 0.7,
+    }), check)
+    assert f.severity == "warning" and not f.result.has_interval
+    assert (
+        " The summary that follows has no interval to read against the "
+        "conventional lines. The title and severity here follow the line this "
+        "report set."
+    ) in f.detail
+    assert READS_THE_INTERVAL not in f.detail
+    assert READS_IT_HERE not in f.detail
+
+
+@pytest.mark.parametrize("check", ["judge", "agreement"])
+def test_a_fixed_figure_below_the_line_is_what_the_note_names(check):
+    """Every item carries the same two labels, so there is no interval and
+    both the summary and the finding read alpha itself."""
+    given = (
+        {"judge": {"human": [0] * 40, "judge": [1] * 40}} if check == "judge"
+        else {"ratings": pd.DataFrame({
+            "item_id": [i for i in range(40) for _ in range(2)],
+            "rater_id": ["ana", "raj"] * 40, "rating": [0, 1] * 40,
+        })}
+    )
+    f = _one(audit(**given, config={"seed": 0, f"{check}_threshold": 0.5}),
+             check)
+    assert f.severity == "warning" and not f.result.has_interval
+    assert "The alpha itself sits below 0.667" in f.result.summary()
+    assert (
+        " The summary that follows reads alpha itself against the "
+        "conventional lines." + READS_IT_HERE
+    ) in f.detail
+
+
+def test_an_interval_with_no_width_below_the_line_is_still_the_one_read(
+        monkeypatch):
+    """By hand. 0.650 to 0.650 against a line of 0.7. The summary reads that
+    interval, and so does the finding."""
+    f = _finding_on(
+        monkeypatch, _built_slices(("a", 60, 0.9, 0.8, 1.0),
+                                   ("b", 60, 0.9, 0.8, 1.0)),
+        agreement=0.65, ci_low=0.65, ci_high=0.65,
+    )
+    assert (f.severity, f.title) == ("warning", JUDGE_BELOW_TITLE)
+    assert "The whole interval sits below 0.667" in f.result.summary()
+    assert READS_THE_INTERVAL + READS_IT_HERE in f.detail
+
+
+def test_the_report_docstring_says_what_a_thin_slice_warning_does_below_the_floor():
+    """2,000 items with 500 wrong and a line of 0.3. The whole interval sits
+    below 0.667. With a thin slice below it the finding is a warning, and the
+    summary says the scores do not support firm conclusions."""
+    text = " ".join(AuditReport.__doc__.split())
+    assert "counts as such a pass" not in text
+    assert (
+        "The judge warning on thin slices is given only when the judge clears "
+        "its line, so the summary names the threshold and the floor there "
+        "too. It is still a warning, so with its whole interval below the "
+        "floor it does not keep that sentence."
+    ) in text
+    floor = (
+        "The judge's agreement with the humans sits wholly below the "
+        "conventional floor of 0.667, so the scores from this judge do not "
+        "support firm conclusions."
+    )
+    for wrong, severity in ((5, "info"), (16, "warning")):
+        r = audit(
+            judge=_judge_parts(_flipped("rest", 2000, 500),
+                               _flipped("T", 20, wrong)),
+            config={"seed": 0, "judge_threshold": 0.3},
+        )
+        f = _one(r, "judge")
+        assert f.severity == severity and f.result.ci_high < 0.667
+        assert (floor in r.summary()) is (severity == "warning")
+        assert UNSUPPORTED_ANYWAY not in r.summary()
+        assert JUDGE_ONLY_AGAINST.format(line="0.300") in r.summary()
+
+
+def test_the_audit_docstring_says_what_a_judge_finding_gives_of_a_slice():
+    text = " ".join(audit.__doc__.split())
+    assert (
+        "The lead gives the interval of that slice, and the figure and "
+        "interval of each other slice it names, or the reason it has none."
+    ) in text
+    assert (
+        "A slice whose figure sits below the overall interval and that has "
+        "no interval of its own is named too, whatever the other slices do."
+    ) in text
+
+
+# ==========================================================================
+# 0.7.0. A judge finding names every kind of slice its module summary only
+# counts. A slice with a figure as low as the named one and an interval that
+# reaches the overall one was counted and never named, and so was a slice
+# that clears the line beside several others below the overall interval.
+# ==========================================================================
+
+def _lead(finding):
+    return finding.detail.split("Judge and human agree")[0]
+
+
+def test_slices_passed_over_for_a_wide_interval_are_named_in_the_report():
+    """'B' and 'C' hold 30 items with 3 wrong and agree at 0.803, lower than
+    'A' on 600 items. Their intervals reach the overall one, so the report
+    counted two slices with lower figures and named neither."""
+    data = _judge_parts(_flipped("A", 600, 40), _flipped("B", 30, 3),
+                        _flipped("C", 30, 3), _flipped("rest", 3000, 0))
+    r = audit(judge=data, config={"seed": 0, "judge_threshold": 0.7})
+    f = _one(r, "judge")
+    t = f.result.by_slice.set_index("slice")
+    for name in "BC":
+        assert t.loc[name, "agreement"] < t.loc["A", "agreement"]
+        assert t.loc[name, "ci_high"] > f.result.ci_low
+    assert (f.severity, f.title) == ("info", JUDGE_CLEARS_SET_TITLE)
+    assert (
+        " 2 slices with figures as low or lower were passed over, because "
+        "each has an interval that reaches that bound."
+    ) in f.result.summary()
+    said = (
+        " Slices 'B' and 'C' have figures as low as that of slice 'A' or "
+        "lower, and their own intervals reach the overall one. The lowest is "
+        f"{_fmt(t.loc['B', 'agreement'])}, on both of them."
+    )
+    assert said in _lead(f)
+    for shown in (r.to_markdown(), r.to_html()):
+        assert re.search(r"Slices .{1,8}B.{1,14}C.{1,8} have figures as low",
+                         shown)
+    # With 'B' alone the module summary gives the name.
+    alone = _one(audit(
+        judge=_judge_parts(_flipped("A", 600, 40), _flipped("B", 30, 3),
+                           _flipped("rest", 3000, 0)),
+        config={"seed": 0, "judge_threshold": 0.7}), "judge")
+    assert "Slice 'B' has a lower figure" in alone.detail
+    assert alone.detail.count("'B'") == 1
+
+
+WIDE = [("W1", 31, 0.24, -0.5, 0.95), ("W2", 25, 0.21, -0.5, 0.96),
+        ("W3", 40, 0.22, -0.4, 0.97), ("W4", 12, 0.23, -0.4, 0.98),
+        ("W5", 33, 0.20, -0.4, 0.99)]
+
+
+@pytest.mark.parametrize("lead, severity", [
+    (("A", 60, 0.25, 0.1, 0.4), "critical"),
+    (("T", 20, 0.25, 0.1, 0.4), "warning"),
+], ids=["large", "thin"])
+@pytest.mark.parametrize("count, names, lowest", [
+    (2, "'W2' and 'W1'", "0.210, on slice 'W2'"),
+    (3, "'W2', 'W3' and 'W1'", "0.210, on slice 'W2'"),
+    (5, "'W5', 'W2', 'W3' and 2 more", "0.200, on slice 'W5'"),
+])
+def test_up_to_three_passed_over_slices_are_named_lowest_first(
+        monkeypatch, lead, severity, count, names, lowest):
+    f = _finding_on(monkeypatch, _built_slices(
+        lead, *WIDE[:count], ("rest", 5000, 0.99, 0.97, 1.0),
+    ))
+    assert f.severity == severity
+    assert (
+        f" Slices {names} have figures as low as that of slice {lead[0]!r} "
+        f"or lower, and their own intervals reach the overall one. The "
+        f"lowest is {lowest}."
+    ) in _lead(f)
+
+
+def test_one_wide_slice_counted_among_others_is_named_with_its_figure(
+        monkeypatch):
+    """By hand. Three slices are counted as passed over, each for its own
+    reason, and each is named."""
+    r = _built_slices(
+        ("A", 60, 0.25, 0.1, 0.4), ("thin", 9, 0.2, 0.1, 0.3),
+        ("wide", 31, 0.22, -0.5, 0.95), ("rare", 40, 0.1, None, None),
+        ("rest", 5000, 0.99, 0.97, 1.0),
+    )
+    r = dataclasses.replace(r, by_slice=r.by_slice.assign(note=""))
+    f = _finding_on(monkeypatch, r)
+    assert " 3 slices with figures as low or lower were passed over" in f.detail
+    lead = _lead(f)
+    assert (
+        " Slice 'wide' has a figure as low as that of slice 'A' or lower, "
+        "0.220 on 31 items, and its own interval reaches the overall one."
+    ) in lead
+    assert " Slice 'rare' has a figure below the overall interval" in lead
+    assert " Slice 'thin' agrees at 0.200 on 9 items" in lead
+
+
+@pytest.mark.parametrize("clears, said", [
+    ([("C", 900, 0.81, 0.77, 0.85)], None),
+    ([("C", 900, 0.81, 0.77, 0.85), ("D", 800, 0.83, 0.78, 0.86)],
+     " Slices 'C' and 'D' sit below the overall interval too, and their own "
+     "intervals start above the line. The lowest start is 0.770, on slice "
+     "'C'."),
+    ([("C", 900, 0.81, 0.77, 0.85), ("D", 800, 0.83, 0.77, 0.86),
+      ("E", 800, 0.84, 0.79, 0.87), ("F", 800, 0.84, 0.79, 0.87)],
+     " Slices 'C', 'D', 'E' and 1 more sit below the overall interval too, "
+     "and their own intervals start above the line. The lowest start is "
+     "0.770, on 2 of them."),
+], ids=["named-by-the-summary", "two", "four"])
+def test_slices_that_clear_the_line_beside_one_that_does_not_are_named(
+        monkeypatch, clears, said):
+    """By hand. 'B' crosses the line. The module summary counts the others
+    below the overall interval, and the finding named only 'B'."""
+    f = _finding_on(monkeypatch, _built_slices(
+        ("B", 60, 0.75, 0.6, 0.88), *clears, ("rest", 5000, 0.99, 0.97, 1.0),
+    ))
+    assert (f.severity, f.title) == ("critical", SLICE_CRITICAL)
+    if said is None:
+        assert "Slice 'C' sits below that bound too, on 900 items." in f.detail
+        assert "'C'" not in _lead(f)
+    else:
+        assert said in _lead(f)
+    assert f.detail.endswith(SLICE_ACTION_ON_A_PASS.format(name="B"))
+
+
+def test_one_clearing_slice_the_summary_counts_is_named_with_its_start(
+        monkeypatch):
+    """By hand. 'A' has the lowest figure and clears the line, 'B' crosses
+    it, and 'C' clears it with a higher figure than both."""
+    f = _finding_on(monkeypatch, _built_slices(
+        ("A", 900, 0.74, 0.72, 0.76), ("B", 60, 0.75, 0.6, 0.88),
+        ("C", 900, 0.81, 0.77, 0.85), ("rest", 5000, 0.99, 0.97, 1.0),
+    ))
+    assert "2 other slices of at least 30 items sit below" in f.detail
+    assert (
+        " Slice 'A' has the lowest figure, and its own interval starts at "
+        "0.720, above the line. Slice 'C' sits below the overall interval "
+        "too, and its own interval starts at 0.770, above the line."
+    ) in _lead(f)
+
+
+_COUNTS = {
+    "passed": r"(\d+) slices with figures as low or lower were passed over",
+    "also": r"(\d+) other slices of (?:at least|fewer than) 30 items sit "
+            r"below that bound too",
+    "thin": r"(\d+) slices of fewer than 30 items sit below that bound as "
+            r"well",
+    "unplaced": r"(\d+)(?: other)? slices have a figure below",
+}
+
+
+def test_no_judge_finding_counts_a_slice_and_leaves_its_name_out(monkeypatch):
+    """1,500 tables built at random, with every kind of row. Each slice a
+    count in the module summary covers is named in the finding, or stands
+    behind three named ones of its kind with a lower or equal figure and
+    their "and N more"."""
+    rng = np.random.default_rng(31)
+    seen = dict.fromkeys(_COUNTS, 0)
+    for case in range(1500):
+        rows, notes = [], []
+        for i in range(int(rng.integers(3, 12))):
+            n = int(rng.choice([5, 12, 29, 30, 60, 600]))
+            figure = float(rng.choice([0.2, 0.5, 0.75, 0.8, 0.85, 0.92]))
+            low = figure - float(rng.choice([0.02, 0.1, 0.3]))
+            high = figure + float(rng.choice([0.02, 0.05, 0.2]))
+            kind = rng.choice(["interval", "interval", "fixed", "undefined"])
+            if kind != "interval":
+                low = high = None
+            rows.append((f"s{i}", n, figure, low, high))
+            notes.append(kind)
+        r = _built_slices(*rows)
+        r = dataclasses.replace(r, by_slice=r.by_slice.assign(note=[
+            note if kind == "fixed" else ""
+            for note, kind in zip(r.by_slice["note"], notes)
+        ]))
+        f = _finding_on(monkeypatch, r, float(rng.choice([0.5, 0.7, 0.92])))
+        text = r.summary()
+        t = r.by_slice
+        top = t["ci_high"].where(
+            t["ci_high"].notna(),
+            t["agreement"].where(t["note"] != "", np.inf),
+        )
+        below, big = top < r.ci_low, t["n_items"] >= 30
+        wide = t["ci_high"].notna() & ~below
+        bare = t["ci_high"].isna() & (t["note"] == "") & (
+            t["agreement"] < r.ci_low
+        )
+        counted = [k for k, words in _COUNTS.items() if re.search(words, text)]
+        for key in counted:
+            seen[key] += 1
+        if not counted:
+            continue
+        picked = t[below & big] if (below & big).any() else t[below]
+        low = picked["agreement"].min() if len(picked) else -np.inf
+        groups = {
+            "large below": t[below & big], "thin below": t[below & ~big],
+            "no interval": t[bare],
+            "wide": t[wide & (t["agreement"] <= low)],
+        }
+        for kind, group in groups.items():
+            names = list(group["slice"])
+            missing = [n for n in names if f"{n!r}" not in f.detail]
+            if kind == "wide" and "passed" not in counted:
+                missing = []
+            assert not missing or (
+                len(names) - len(missing) >= 3
+                and re.search(r" and \d+ more ", f.detail)
+            ), (case, kind, names, missing, f.detail)
+    assert min(seen.values()) > 40, seen
+
+
+# ==========================================================================
+# 0.7.0. The lead names one slice as the lowest only when no other shares
+# that figure. One missed fail always gives a figure of 0, so two slices
+# with one each tie.
+# ==========================================================================
+
+@pytest.mark.parametrize("sizes, said", [
+    ((60, 60), " Slices 'a' and 'b' have figures below the overall interval "
+               "and no interval of their own. The lowest is 0.000, on both of "
+               "them."),
+    ((60, 80, 70), " Slices 'a', 'b' and 'c' have figures below the overall "
+                   "interval and no interval of their own. The lowest is "
+                   "0.000, on all 3 of them."),
+])
+def test_a_lowest_figure_several_slices_share_is_put_on_no_single_one(
+        sizes, said):
+    data = _judge_parts(
+        *[(name, [0] + [1] * (n - 1), [1] * n)
+          for name, n in zip("abc", sizes)], _flipped("rest", 3000, 0),
+    )
+    f = _one(audit(judge=data, config={"seed": 0, "judge_threshold": 0.7}),
+             "judge")
+    figures = f.result.by_slice.set_index("slice")["agreement"]
+    assert all(figures[n] == 0 for n in "abc"[:len(sizes)])
+    assert said in f.detail
+    assert "on slice 'a'" not in f.detail
+
+
+def test_some_of_several_slices_can_share_the_lowest_figure(monkeypatch):
+    """By hand. Two of three slices with no interval tie, and so do two of
+    three starts on a pass, one of them a few ulps from the other."""
+    r = _built_slices(
+        ("U", 40, 0.2, None, None), ("V", 40, 0.2, None, None),
+        ("W", 40, 0.3, None, None), ("rest", 5000, 0.99, 0.97, 1.0),
+    )
+    r = dataclasses.replace(r, by_slice=r.by_slice.assign(note=""))
+    assert (
+        "no interval of their own. The lowest is 0.200, on 2 of them."
+    ) in _finding_on(monkeypatch, r).detail
+    f = _finding_on(monkeypatch, _built_slices(
+        ("A", 600, 0.80, 0.75, 0.85), ("B", 600, 0.81, 0.78, 0.85),
+        ("C", 600, 0.82, float(np.nextafter(0.75, 0)), 0.86),
+        ("rest", 5000, 0.99, 0.97, 1.0),
+    ))
+    assert f.severity == "info"
+    assert (
+        "each one's own interval starts above that line too. The lowest "
+        "start is 0.750, on 2 of them."
+    ) in f.detail
+
+
+# ==========================================================================
+# 0.7.0. A finding that says it cannot place a slice asks for more labels
+# from it, and a pass beside one does not say there is nothing to do.
+# ==========================================================================
+
+KEEP_LABELLING = (
+    "Keep labelling a slice of items by hand each round, since a judge that "
+    "drifts shows up nowhere else."
+)
+
+
+def test_a_pass_beside_a_slice_with_no_interval_asks_for_labels_from_it():
+    """200 items. The humans failed 2 and the judge passed all of them. The
+    pass said "has no interval to place it with" and "Nothing to do
+    here."."""
+    data = _judge_parts(("U", [0] * 2 + [1] * 198, [1] * 200),
+                        _flipped("rest", 3000, 0))
+    r = audit(judge=data, config={"seed": 0})
+    f = _one(r, "judge")
+    assert (f.severity, f.title) == ("info", "The judge tracks the humans")
+    assert (
+        "Slice 'U' agrees at -0.003 on 200 items and has no interval to place "
+        "it with."
+    ) in f.detail
+    assert f.detail.endswith(
+        " Have humans label more items from slice 'U' before any ranking "
+        "leans on it. " + KEEP_LABELLING
+    )
+    assert "Nothing to do here" not in r.to_markdown()
+    # Without that slice the action is as it was.
+    plain = _one(audit(judge=_judge_parts(_flipped("other", 200, 0),
+                                          _flipped("rest", 3000, 0)),
+                       config={"seed": 0}), "judge")
+    assert plain.detail.endswith(" Nothing to do here. " + KEEP_LABELLING)
+
+
+UNPLACED_ROWS = [("U", 40, 0.2, None, None), ("V", 25, 0.3, None, None)]
+
+
+@pytest.mark.parametrize("beside, threshold, severity, ending", [
+    ([], 0.7, "info",
+     " Have humans label more items from slices 'U' and 'V' before any "
+     "ranking leans on them. " + KEEP_LABELLING),
+    ([("A", 600, 0.80, 0.75, 0.85)], 0.7, "info",
+     " Have humans label more items from slices 'U' and 'V' before any "
+     "ranking leans on them. Keep labelling a slice of items by hand each "
+     "round, with items from slice 'A' in it, since a judge that drifts "
+     "shows up nowhere else."),
+    ([("A", 600, 0.70, 0.60, 0.80)], 0.5, "info",
+     "does not take this as a pass against it. Have humans label more items "
+     "from slices 'U' and 'V' before any ranking leans on them. Keep "
+     "labelling a slice of items by hand each round, with items from slice "
+     "'A' in it, since a judge that drifts shows up nowhere else."),
+    ([("T", 20, 0.1, -0.1, 0.3)], 0.7, "warning",
+     " Have humans label more items from slice 'T' before any ranking leans "
+     "on it. The same goes for slices 'U' and 'V', which have no interval."),
+    ([("A", 60, 0.1, -0.1, 0.3)], 0.7, "critical",
+     "before the comparison is used to pick anything. Have humans label more "
+     "items from slices 'U' and 'V' before any ranking leans on them."),
+    ([], 0.92, "warning",
+     "from the decision the judge is used for. Have humans label more items "
+     "from slices 'U' and 'V' before any ranking leans on them."),
+    ([], 0.99, "warning",
+     "and set judge_threshold from it. Have humans label more items from "
+     "slices 'U' and 'V' before any ranking leans on them."),
+], ids=["pass", "pass-beside-A", "low-line-beside-A", "thin", "critical",
+        "open", "below"])
+def test_every_judge_finding_asks_for_labels_from_a_slice_it_cannot_place(
+        monkeypatch, beside, threshold, severity, ending):
+    r = _built_slices(*UNPLACED_ROWS, *beside,
+                      ("rest", 5000, 0.99, 0.97, 1.0))
+    r = dataclasses.replace(r, by_slice=r.by_slice.assign(note=""))
+    f = _finding_on(monkeypatch, r, threshold)
+    assert f.severity == severity
+    assert f.detail.endswith(ending), f.detail
+    assert "Nothing to do here" not in f.detail
+
+
+def test_a_pass_on_a_low_line_asks_for_labels_from_a_slice_it_cannot_place(
+        monkeypatch):
+    """By hand. The whole eval clears a line of 0.3 and not 0.667."""
+    r = _built_slices(UNPLACED_ROWS[0], ("rest", 5000, 0.6, 0.5, 0.7))
+    r = dataclasses.replace(r, by_slice=r.by_slice.assign(note=""))
+    f = _finding_on(monkeypatch, r, 0.3, agreement=0.55, ci_low=0.45,
+                    ci_high=0.65)
+    assert f.severity == "info"
+    assert f.detail.endswith(
+        "does not take the summary above as the verdict. Have humans label "
+        "more items from slice 'U' before any ranking leans on it. "
+        + KEEP_LABELLING
+    )
+
+
+# ==========================================================================
+# 0.7.0. The critical slice finding reads the overall interval against the
+# line before it gives the interval of any slice. The sentences on "the
+# interval" came after a slice's interval and read as if they were about it.
+# ==========================================================================
+
+@pytest.mark.parametrize("threshold, side", [(0.958, "below"), (0.957, "above")])
+def test_the_critical_finding_places_the_overall_interval_first(threshold,
+                                                                side):
+    """'hard' has 60 items with 20 wrong and 'rest' 3,000 with 30 wrong. The
+    overall interval starts at 0.95752 and the one on 'hard' runs from 0.101
+    to 0.564."""
+    data = _judge_parts(_flipped("hard", 60, 20), _flipped("rest", 3000, 30))
+    f = _one(audit(judge=data, config={"seed": 0,
+                                       "judge_threshold": threshold}), "judge")
+    assert f.severity == "critical"
+    assert f"{f.result.ci_low:.5f}" == "0.95752"
+    lead = _lead(f)
+    note = lead.index("The summary that follows reads the interval against")
+    own = lead.index("The interval on slice 'hard' runs from 0.101 to 0.564.")
+    assert lead.index(f"{threshold:.3f}") < note < own
+    said = "The lower end of the interval on the whole eval is 0.95752, just "
+    if side == "below":
+        assert note < lead.index(said + "below the line.") < own
+    else:
+        # The module summary prints 0.958 there, off this line.
+        assert "end of the interval" not in lead
+
+
+# ==========================================================================
+# 0.7.0. A line set in the config prints with the digits it was given, so a
+# figure just off it is never on the wrong side of the line as printed.
+# ==========================================================================
+
+@pytest.mark.parametrize("threshold, shown", [
+    (0.7125, "0.7125"), (0.70123, "0.70123"), (0.3, "0.300"), (0.95, "0.950"),
+    (0.66604, "0.66604"), (0.700001, "0.700001"),
+    # Worked out by the caller, so six places.
+    (2 / 3, "0.666667"), (0.7123456789, "0.712346"),
+    # A hair off a conventional line or the top of the scale.
+    (0.6670000001, "0.6670000001"), (0.79999999, "0.79999999"),
+    (0.99999999, "0.99999999"),
+])
+@pytest.mark.parametrize("check", ["judge", "agreement"])
+def test_a_set_line_prints_with_the_digits_it_was_given(
+        check, threshold, shown, judge_good, ratings_good):
+    given = (
+        {"judge": judge_good} if check == "judge"
+        else {"ratings": ratings_good}
+    )
+    f = _one(audit(**given, config={
+        "seed": 1, f"{check}_threshold": threshold,
+    }), check)
+    assert set(_threshold_figures(f)) == {shown}
+
+
+def test_a_line_far_nearer_zero_than_its_places_reads_as_it_was_given():
+    f = _one(audit(judge=_judge_parts(_flipped("rest", 200, 20)),
+                   config={"seed": 0, "judge_threshold": 1e-30}), "judge")
+    assert "wholly above the 1e-30 this report is holding it to" in f.detail
+
+
+def test_a_slice_that_starts_just_under_the_line_prints_under_it(monkeypatch):
+    """By hand. The line is 0.70123 and the slice starts at 0.70118. The
+    line printed as 0.701, below the start of a slice it said falls short."""
+    f = _finding_on(monkeypatch, _built_slices(
+        ("A", 60, 0.75, 0.70118, 0.85), ("rest", 5000, 0.99, 0.97, 1.0),
+    ), 0.70123)
+    assert f.severity == "critical"
+    assert "wholly above the 0.70123 this report is holding it to" in f.detail
+    assert " The interval on slice 'A' runs from 0.70118 to 0.850." in f.detail
+
+
+def test_an_end_just_off_a_worked_out_line_is_given_beside_that_line(
+        monkeypatch):
+    """By hand. The line has ten digits and prints at six places, as
+    0.901235. An end that prints on its own side of that is given alone. One
+    at 0.90123461 is above the line and would read as below it, so the line
+    is given beside it, both to where they part."""
+    for low, said, severity in (
+        (0.9011987654, "0.90120, just below the line.", "warning"),
+        (0.9012345321, "0.9012345, just below the line.", "warning"),
+        (0.9012346101, "0.90123461, just above the line at 0.90123457.",
+         "info"),
+    ):
+        f = _finding_on(monkeypatch, _built_slices(
+            ("a", 60, 0.98, 0.96, 1.0), ("rest", 5000, 0.99, 0.97, 1.0),
+        ), 0.9012345678, ci_low=low)
+        assert f.severity == severity
+        assert "This report sets the line at 0.901235, above" in f.detail
+        assert (
+            f" The lower end of the interval is {said} The summary that "
+            f"follows prints it as 0.901."
+        ) in f.detail
+
+
+def test_the_report_summary_prints_the_line_it_was_given():
+    r = audit(
+        judge=_judge_parts(_flipped("rest", 2000, 500)),
+        config={"seed": 0, "judge_threshold": 0.3125},
+    )
+    assert _one(r, "judge").severity == "info"
+    assert JUDGE_ONLY_AGAINST.format(line="0.3125") in r.summary()
+
+
+def test_the_audit_docstring_says_which_slices_it_names_and_asks_about():
+    text = " ".join(audit.__doc__.split())
+    assert (
+        "The slices the module summary only counts are named in the lead as "
+        "well, up to three of each kind."
+    ) in text
+    assert (
+        "The action asks for more labels from it, and a pass beside one does "
+        "not say there is nothing to do."
+    ) in text
+
+
+def test_a_slice_that_starts_on_the_line_prints_as_the_line(monkeypatch):
+    """By hand. Touching the line is not clearing it, and the start of the
+    slice prints with the digits of the line it sits on."""
+    f = _finding_on(monkeypatch, _built_slices(
+        ("A", 60, 0.75, 0.7125, 0.85), ("rest", 5000, 0.99, 0.97, 1.0),
+    ), 0.7125)
+    assert f.severity == "critical"
+    assert "and slice 'A' does not clear that line." in f.detail
+    assert " The interval on slice 'A' runs from 0.7125 to 0.850." in f.detail
+
+
+@pytest.mark.parametrize("check, given", [
+    ("judge", {"judge": _matching_judge()}),
+    ("agreement", {"ratings": _matching_ratings()}),
+])
+def test_an_exact_bound_just_over_the_line_never_prints_as_it(check, given):
+    """100 items that all match. The line is the bound cut to four places, so
+    both round to one figure at three. The finding said alpha would still be
+    0.941, above the 0.941 it is held to."""
+    plain = _one(audit(**given, config={"seed": 0}), check)
+    bound = plain.lower_bound
+    assert f"alpha {bound:.3f}, above the 0.667" in plain.detail or (
+        f"alpha would still be {bound:.3f}, above the 0.667" in plain.detail
+    )
+    line = math.floor(bound * 1e4) / 1e4
+    assert f"{line:.3f}" == f"{bound:.3f}" and line < bound
+    f = _one(audit(**given, config={"seed": 0, f"{check}_threshold": line}),
+             check)
+    assert f.severity == "info" and f.lower_bound == bound
+    shown = re.search(
+        r"alpha (?:would still be )?(\d\.\d+), above the (\d\.\d+) ", f.detail
+    )
+    figure, against = map(Decimal, shown.groups())
+    assert against == Decimal(repr(line))
+    assert against < figure
+    assert figure == round(Decimal(bound), -figure.as_tuple().exponent)
+
+
+@pytest.mark.parametrize("end, title", [
+    (0.95, "Judge-human agreement is constant across resamples of 5085 "
+           "items, and its interval has no width"),
+    (0.65, JUDGE_BELOW_TITLE),
+], ids=["above-the-line", "below-the-line"])
+def test_an_interval_with_no_width_still_names_the_slices_it_counts(
+        monkeypatch, end, title):
+    """By hand. The two findings on an interval with no width name the
+    slices the module summary counts, and ask for labels from them."""
+    r = _built_slices(("T", 20, 0.25, 0.1, 0.4), ("W", 25, 0.22, -0.5, 0.96),
+                      ("U", 40, 0.2, None, None), ("rest", 5000, 0.99, 0.97, 1.0))
+    r = dataclasses.replace(r, by_slice=r.by_slice.assign(note=""))
+    f = _finding_on(monkeypatch, r, ci_low=end, ci_high=end)
+    assert (f.severity, f.title) == ("warning", title)
+    assert " 2 slices with figures as low or lower were passed over" in f.detail
+    lead = _lead(f)
+    assert (
+        " Slice 'W' has a figure as low as that of slice 'T' or lower, 0.220 "
+        "on 25 items, and its own interval reaches the overall one. Slice "
+        "'U' has a figure below the overall interval, 0.200 on 40 items, and "
+        "no interval of its own."
+    ) in lead
+    assert f.detail.endswith(
+        " Have humans label more items from slice 'T' before any ranking "
+        "leans on it. The same goes for slice 'U', which has no interval."
+    )
+
+
+def test_a_slice_passed_over_with_no_interval_above_the_bound_is_named(
+        monkeypatch):
+    """By hand. The figure of 'A' sits above the top of its own interval,
+    which can happen at a low confidence level. So 'F' and 'U' have figures
+    as low as that of 'A' and above the overall lower bound of 0.9. The
+    summary counted both and the finding named neither."""
+    r = _built_slices(
+        ("A", 60, 0.94, 0.7, 0.89), ("F", 40, 0.92, None, None),
+        ("U", 40, 0.93, None, None), ("rest", 5000, 0.99, 0.97, 1.0),
+    )
+    r = dataclasses.replace(r, by_slice=r.by_slice.assign(note=[
+        "", r.by_slice["note"][1], "", ""
+    ]))
+    f = _finding_on(monkeypatch, r, 0.6)
+    assert (
+        " 2 slices with figures as low or lower were passed over, because "
+        "each has no interval."
+    ) in f.detail
+    assert (
+        " Slices 'F' and 'U' have figures as low as that of slice 'A' or "
+        "lower and cannot be placed below the overall interval. The lowest "
+        "is 0.920, on slice 'F'."
+    ) in _lead(f)
+    one = r.by_slice.assign(
+        ci_low=[0.7, 0.8, math.nan, 0.97], ci_high=[0.89, 0.85, math.nan, 1.0],
+        n_items=[60, 9, 40, 5000],
+    )
+    f = _finding_on(monkeypatch, dataclasses.replace(r, by_slice=one), 0.6)
+    assert (
+        " Slice 'U' has a figure as low as that of slice 'A' or lower, 0.930 "
+        "on 40 items, and cannot be placed below the overall interval."
+    ) in _lead(f)
+
+
+def test_passed_over_slices_are_never_all_said_to_have_an_interval(
+        monkeypatch):
+    """By hand. 'W' has an interval that reaches the overall one and 'U' has
+    none. The sentence that names both holds for each of them."""
+    r = _built_slices(
+        ("A", 60, 0.94, 0.7, 0.89), ("W", 40, 0.92, 0.6, 0.99),
+        ("U", 40, 0.93, None, None), ("rest", 5000, 0.99, 0.97, 1.0),
+    )
+    r = dataclasses.replace(r, by_slice=r.by_slice.assign(note=""))
+    lead = _lead(_finding_on(monkeypatch, r, 0.6))
+    assert (
+        " Slices 'W' and 'U' have figures as low as that of slice 'A' or "
+        "lower and cannot be placed below the overall interval. The lowest "
+        "is 0.920, on slice 'W'."
+    ) in lead

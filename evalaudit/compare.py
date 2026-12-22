@@ -159,7 +159,11 @@ def compare_paired(
         chi-square from 25. From 25 to 1,000 items that changed, at levels
         of 1%, 2.5%, 5%, 10% and 20%, that chi-square rejected only where
         the exact test did too, as ``tests/test_compare.py`` checks. Past
-        1,000 the package does not check it.
+        1,000 the package does not check it. The gap opens at a level of
+        about 31%, a confidence of about 69%. From there up the chi-square
+        can reject where the exact test does not. The lowest such case from
+        25 to 3,000 items that changed is 21 won against 14, with an exact
+        p-value of 0.31050 and a chi-square one of 0.31049.
         ``"wilcoxon"`` is the signed-rank test, reported with the
         Hodges-Lehmann shift and its distribution-free interval. The shift
         is the median of the pairwise averages of the per-item differences,
@@ -623,8 +627,7 @@ def _mcnemar(
         # says plainly that the table was empty.
         p_value = 1.0
     elif n_disc < _EXACT_BELOW:
-        smaller = min(n_a_only, n_b_only)
-        p_value = float(min(2 * _stats.binom.cdf(smaller, n_disc, 0.5), 1.0))
+        p_value = _mcnemar_exact_p(n_a_only, n_b_only, confidence)
     else:
         stat = (abs(n_a_only - n_b_only) - 1.0) ** 2 / n_disc
         p_value = float(_stats.chi2.sf(stat, 1))
@@ -1268,9 +1271,24 @@ def _mcnemar_exact_p(won_a: int, won_b: int, confidence: float) -> float:
     """McNemar's exact test, two-sided, on the items each system alone won.
 
     The binomial test on the items that changed, at every count of them.
+    It is the test ``method="mcnemar"`` reports under _EXACT_BELOW of them.
     The paired bootstrap on 0/1 scores sets it beside its interval as a
-    check on a winner the interval names. A p-value near the level is
-    settled by :func:`_on_the_level`.
+    check on a winner the interval names.
+    """
+    return _mcnemar_counts_p(
+        won_a, won_b, _complement(confidence),
+        _complement_fraction(confidence),
+    )
+
+
+def _mcnemar_counts_p(won_a: int, won_b: int, level: float,
+                      exact_level: Fraction) -> float:
+    """That p-value, settled against the level by :func:`_on_the_level`.
+
+    scipy gives 0.11846923828124999 for 11 against 4, which is exactly
+    3883/32768 and a hair higher. ``level`` and ``exact_level`` are as for
+    :func:`_fisher_counts_p`, and power.py reads the same rule when it
+    looks for the tables the test rejects on.
     """
     changed = won_a + won_b
     if changed == 0:
@@ -1285,10 +1303,7 @@ def _mcnemar_exact_p(won_a: int, won_b: int, confidence: float) -> float:
             tail += term
         return min(Fraction(2 * tail, 2 ** changed), Fraction(1))
 
-    return _on_the_level(
-        p, _complement(confidence), _complement_fraction(confidence),
-        changed, exact,
-    )
+    return _on_the_level(p, level, exact_level, changed, exact)
 
 
 # An exact p-value this close to the level, relative to it, is worked out

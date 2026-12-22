@@ -5585,3 +5585,96 @@ def test_mcnemars_chi_square_rejects_only_where_the_exact_test_does(level):
             continue
         fewest = int(rejecting[0])
         assert _mcnemar_fraction(fewest, changed - fewest) < level, changed
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. McNemar's exact p-value under 25 items that changed, held against
+# the level exactly. scipy stores a few of them one unit in the last place
+# low, and at a level equal to one of those the test read as rejecting.
+# --------------------------------------------------------------------------
+
+def _won(won_a, won_b):
+    """0/1 scores where A alone passes won_a items and B alone won_b."""
+    return [1] * won_a + [0] * won_b, [0] * won_a + [1] * won_b
+
+
+@pytest.mark.parametrize("won_a, won_b, p, confidence, shown, level", [
+    # scipy gives 0.11846923828124999, 0.30175781249999994 and
+    # 0.6072387695312499.
+    (11, 4, "0.11846923828125", 0.88153076171875, "p=0.1185",
+     "11.846923828125%"),
+    (5, 10, "0.3017578125", 0.6982421875, "p=0.3018", "30.17578125%"),
+    (9, 6, "0.60723876953125", 0.39276123046875, "p=0.6072",
+     "60.723876953125%"),
+])
+def test_a_mcnemar_p_value_exactly_on_the_level_does_not_reject(
+    won_a, won_b, p, confidence, shown, level
+):
+    """Each table has an exact p-value equal to 1 - confidence, so the test
+    does not reject. The interval excludes zero there, and the summary read
+    as a plain winner."""
+    assert _mcnemar_fraction(won_a, won_b) == Fraction(p)
+    assert Fraction(p) == 1 - Fraction(str(confidence))
+    a, b = _won(won_a, won_b)
+    r = compare_paired(a, b, confidence=confidence)
+    assert r.method == "mcnemar" and not r.crosses_zero
+    assert r.p_value == float(p)
+    assert r.summary().endswith(
+        f" McNemar's test gives {shown}, which does not reject a difference "
+        f"of zero at the {level} level. {_DISAGREE}"
+    )
+
+
+def test_the_exact_level_decides_every_mcnemar_table_under_25():
+    """Every table of 1 to 24 items that changed, at a level equal to its
+    exact p-value and at the levels written one step either side of it. The
+    p-value reads as rejecting exactly when the fraction is below the level
+    as written. The count at the end says the ties were there to test. Past
+    17 items a confidence of 1 - p has more digits than a float shows, so
+    those tables give near misses."""
+    on_the_level = 0
+    for changed in range(1, 25):
+        for fewer in range(changed // 2 + 1):
+            exact = _mcnemar_fraction(changed - fewer, fewer)
+            if exact == 1:
+                continue
+            a, b = _won(changed - fewer, fewer)
+            middle = float(1 - exact)
+            for confidence in (middle, math.nextafter(middle, 0),
+                               math.nextafter(middle, 1)):
+                r = compare_paired(a, b, method="mcnemar",
+                                   confidence=confidence)
+                level = 1 - Fraction(repr(confidence))
+                on_the_level += exact == level
+                assert r.p_value == pytest.approx(float(exact), rel=1e-12)
+                assert (r.p_value < float(level)) == (exact < level), (
+                    changed, fewer, confidence
+                )
+    assert on_the_level > 50
+
+
+def test_mcnemars_chi_square_goes_under_the_exact_test_from_31_percent():
+    """The other side of the test above. At a level of about 31% and up the
+    chi-square can reject alone, and compare_paired then names a winner the
+    exact test does not back. The lowest such case is 21 against 14, and the
+    docstring gives it."""
+    lowest = (1.0, None, None, None)
+    for changed in range(25, 1001):
+        lost = np.arange((changed + 1) // 2)
+        exact = np.minimum(2 * stats.binom.cdf(lost, changed, 0.5), 1.0)
+        corrected = stats.chi2.sf(
+            (changed - 2 * lost - 1.0) ** 2 / changed, 1)
+        alone = np.flatnonzero(corrected < exact * (1 - 1e-9))
+        for i in alone:
+            lowest = min(lowest, (float(corrected[i]), float(exact[i]),
+                                  changed - int(lost[i]), int(lost[i])))
+    corrected, exact, won, lost = lowest
+    assert (won, lost) == (21, 14)
+    assert (f"{exact:.5f}", f"{corrected:.5f}") == ("0.31050", "0.31049")
+    r = compare_paired([1] * 21 + [0] * 14, [0] * 21 + [1] * 14,
+                       confidence=0.6895)
+    assert r.p_value < 0.3105 < exact
+    assert "System A is higher by this measure." in r.summary()
+    doc = " ".join(compare_paired.__doc__.split())
+    assert "at a level of about 31%, a confidence of about 69%" in doc
+    assert "21 won against 14, with an exact p-value of 0.31050" in doc

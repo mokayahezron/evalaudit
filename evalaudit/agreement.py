@@ -65,6 +65,11 @@ _NOTE_ONE_ITEM = "only one item left with two or more ratings"
 # A block holds a few arrays at once, so the peak is a small multiple of it.
 _BLOCK_BUDGET = 4_000_000
 
+# With at most this many distinct values, such as labels or a short scale,
+# the bootstrap reads the full table of items by values, as long as the
+# table fits in one block's budget.
+_FEW_VALUES = 16
+
 
 def rater_agreement(
     ratings: pd.DataFrame,
@@ -87,10 +92,11 @@ def rater_agreement(
         every rating is missing is refused, and the message says so. On the
         rows that remain, a missing or empty-string ``item_id`` or ``rater_id`` is
         refused, and so is a column that mixes string ids with other ids,
-        since rater "1" and rater 1 would silently become two raters. Two
-        rows for one rater on one item are refused. Ragged and incomplete
-        designs are fine. The frame's index is ignored and the frame is not
-        changed.
+        since rater "1" and rater 1 would silently become two raters. So is
+        one that mixes booleans with numbers, since Python counts True and 1
+        as equal and the two would silently become one. Two rows for one
+        rater on one item are refused. Ragged and incomplete designs are
+        fine. The frame's index is ignored and the frame is not changed.
     level
         ``"nominal"`` for unordered labels, where any two different ratings
         disagree equally. ``"ordinal"`` for ranked categories, where the
@@ -352,8 +358,10 @@ def _check_ids(ids: pd.Series, column: str) -> None:
     A missing id used to be dropped from alpha by groupby and still counted
     in n_raters and the dropout table. An empty string is a blank cell. A
     column that mixes strings with other ids turns rater "1" and rater 1
-    into two raters without a word. An id that cannot be a key, such as a
-    list, raised "TypeError: unhashable type: 'list'" from inside pandas.
+    into two raters without a word. One that mixes booleans with numbers
+    turned rater True and rater 1 into one. An id that cannot be a key, such
+    as a list, raised "TypeError: unhashable type: 'list'" from inside
+    pandas.
     """
     values = ids.to_numpy()
     missing = np.asarray(pd.isna(values), dtype=bool)
@@ -379,7 +387,8 @@ def _check_ids(ids: pd.Series, column: str) -> None:
 
 def _refuse_mixed_ids(ids: np.ndarray, name: str, what: str = "the column",
                       noun: str = "id"):
-    """Refuse ids that mix strings with other types.
+    """Refuse ids that mix strings with other types, or booleans with
+    numbers.
 
     Id 7 and id "7" are one thing to the person who wrote them and two to
     everything that groups by id. ``ids`` holds no missing ids. ``name`` is
@@ -394,6 +403,26 @@ def _refuse_mixed_ids(ids: np.ndarray, name: str, what: str = "the column",
             f"{name} must not mix strings with other types, got {text} and "
             f"{other}. Convert {what} to one type, so that the same {noun} "
             f"cannot end up as two different ones."
+        )
+    _refuse_true_beside_one(ids, name, what, noun)
+
+
+def _refuse_true_beside_one(ids: np.ndarray, name: str, what: str,
+                            noun: str) -> None:
+    """Refuse ids that mix booleans with numbers.
+
+    True equals 1 in Python and False equals 0, so everything that groups by
+    id reads rater True and rater 1 as one rater. The arguments are those of
+    ``_refuse_mixed_ids``. Columns that name the same things, such as the
+    models and the winner of a comparison, are passed as one array.
+    """
+    mixed = _bool_and_number(ids)
+    if mixed is not None:
+        raise ValueError(
+            f"{name} must not mix booleans with numbers, got "
+            f"{_show(mixed[0])} and {_show(mixed[1])}. Convert {what} to one "
+            f"type, because True and 1 are equal in Python, and so are False "
+            f"and 0, so two different {noun}s could be read as one."
         )
 
 
@@ -485,11 +514,12 @@ def _codes(raw, level: str, name: str = "rating", noun: str = "rating",
                 f"one type first, because a string and a number that look "
                 f"alike cannot be matched without guessing."
             )
-        if "bool" in kinds and "number" in kinds:
+        mixed = _bool_and_number(raw)
+        if mixed is not None:
             raise ValueError(
                 f"{name} must not mix booleans with numbers at "
-                f"level='nominal', got {_show(kinds['bool'])} and "
-                f"{_show(kinds['number'])}. Convert them to one type first, "
+                f"level='nominal', got {_show(mixed[0])} and "
+                f"{_show(mixed[1])}. Convert them to one type first, "
                 f"because True and 1 cannot be matched without guessing."
             )
         _check_keys(raw, name, noun)
@@ -596,6 +626,59 @@ def _value_kinds(values: np.ndarray) -> dict:
         if len(first) == 4:
             break
     return first
+
+
+def _bool_and_number(values: np.ndarray):
+    """The first boolean and the first number among the values, or None when
+    they do not hold both.
+
+    A tuple is one value, and (True, "x") equals (1, "x"). So two tuples are
+    returned when they are equal and one holds a boolean where the other
+    holds a number. The one with the first boolean comes first. Tuples that
+    are not equal never merge, whatever they hold. A frozenset is read the
+    same way.
+    """
+    kinds = _value_kinds(values)
+    if "bool" in kinds and "number" in kinds:
+        return kinds["bool"], kinds["number"]
+    if "other" not in kinds:
+        return None
+    held = {}
+    for value in values:
+        if not isinstance(value, (tuple, frozenset)) or not _hashable(value):
+            continue
+        first = held.setdefault(value, value)
+        if first is value:
+            continue
+        holder = _boolean_holder(first, value)
+        if holder is not None:
+            return (first, value) if holder is first else (value, first)
+    return None
+
+
+def _boolean_holder(first, second):
+    """Which of two equal values holds a boolean where the other holds a
+    number, or None when they hold the same kinds throughout.
+
+    Tuples are read part by part and the first part that differs decides.
+    Equal frozensets can list their members in different orders, so each
+    member of the first is read against the one equal to it in the second.
+    """
+    if isinstance(first, tuple):
+        pairs = zip(first, second)
+    elif isinstance(first, frozenset):
+        equal = {member: member for member in second}
+        pairs = ((member, equal[member]) for member in first)
+    else:
+        flags = [isinstance(v, (bool, np.bool_)) for v in (first, second)]
+        if flags[0] == flags[1]:
+            return None
+        return first if flags[0] else second
+    for one, other in pairs:
+        holder = _boolean_holder(one, other)
+        if holder is not None:
+            return first if holder is one else second
+    return None
 
 
 def _first_string_and_other(kinds: dict):
@@ -726,8 +809,8 @@ class _Units:
     def counts(self) -> np.ndarray:
         """The full (U, V) table of ratings per value.
 
-        Alpha does not use it. It is for callers that read nominal labels
-        with few values. With many distinct values it is large.
+        It is for nominal labels and scales with few values. With many
+        distinct values it is large.
         """
         table = np.zeros((self.n_units, len(self.values)))
         table[self.cell_unit, self.cell_code] = self.cell_count
@@ -743,7 +826,16 @@ class _Units:
 
     def resampled_marginals(self, picks: np.ndarray) -> np.ndarray:
         """Ratings per value in each resample, (B, V), from the (B, U)
-        multiplicities."""
+        multiplicities.
+
+        With few values the full table is small and its product runs several
+        times faster than the sparse one. Every count is a whole number, so
+        the two give the same figures. Both come back in column order, since
+        the order in memory decides how a later sum over values rounds.
+        """
+        n_values = len(self.values)
+        if n_values <= _FEW_VALUES and self.n_units * n_values <= _BLOCK_BUDGET:
+            return np.asfortranarray(picks @ self.counts)
         return (self._by_value @ picks.T).T
 
     @property
@@ -1163,11 +1255,12 @@ def _multiplicities(idx: np.ndarray, n_units: int) -> np.ndarray:
 
     One bincount over the flattened index matrix. Building this with
     np.add.at, or worse a loop, is where a vectorised bootstrap quietly
-    stops being one.
+    stops being one. ``idx`` is used up. Each row is shifted in place, since
+    a shifted copy would be as large as the draw itself.
     """
     n_boot = idx.shape[0]
-    offset = idx + np.arange(n_boot)[:, None] * n_units
-    flat = np.bincount(offset.ravel(), minlength=n_boot * n_units)
+    idx += np.arange(n_boot)[:, None] * n_units
+    flat = np.bincount(idx.ravel(), minlength=n_boot * n_units)
     return flat.reshape(n_boot, n_units).astype(float)
 
 
@@ -1294,7 +1387,8 @@ def cohens_kappa(
     confidence
         Nominal coverage of the interval, default 0.95.
     n_boot
-        Bootstrap resamples of items, a whole number of at least 1.
+        Bootstrap resamples of items, a whole number of at least 1. The run
+        time grows with it, and the notes give the cost.
     seed
         Seeds the bootstrap. Set it in anything you publish. It takes
         None, a non-negative whole number, or a numpy SeedSequence or
@@ -1315,6 +1409,17 @@ def cohens_kappa(
     patterns gives no interval either, where an item's pattern is the pair
     of ratings it got, since every resample would be the same data. Ten
     items all rated "a" by one rater and "b" by the other are one pattern.
+
+    On large data the interval is nearly all of the run time. Kappa itself
+    reads the items once. The bootstrap draws ``n_boot`` resamples of all of
+    them, so its time grows with the number of items times ``n_boot``. At
+    the default of 1,000 resamples, 100,000 items took about 2 seconds on
+    one machine, where kappa itself took under 0.1. ``n_boot=100`` took
+    about 0.2 seconds, and its bounds moved about three times as much from
+    seed to seed. The interval cannot be switched off. At 95%, fewer than 40
+    resamples leave less than one in each tail, and the summary says so. The
+    resamples are drawn in blocks, so memory stays about the same however
+    large ``n_boot`` is.
 
     The interval runs narrow on small samples. In
     ``examples/small_n_agreement_coverage_study.py``, two categories and a
@@ -1372,9 +1477,8 @@ def cohens_kappa(
     _, codes = _codes(np.concatenate([a, b]), "nominal", "r1 and r2")
     first, second = codes[:n], codes[n:]
     n_categories = int(codes.max()) + 1
-    agree = (first == second).astype(float)
 
-    observed = agree.sum() / n
+    observed = np.count_nonzero(first == second) / n
     expected = float(
         np.bincount(first, minlength=n_categories).astype(float)
         @ np.bincount(second, minlength=n_categories)
@@ -1385,14 +1489,22 @@ def cohens_kappa(
         else (observed - expected) / (1 - expected)
     )
 
-    by_label = [_by_label(side, n_categories) for side in (first, second)]
+    # Kappa reads an item only through its pair of labels, so a resample is
+    # counted by pair and never by item. Every count is a whole number, so
+    # the figures are the ones a count by item gives.
+    pairs, pair_of_item = np.unique(
+        first * n_categories + second, return_inverse=True
+    )
+    sides = pairs // n_categories, pairs % n_categories
+    alike = (sides[0] == sides[1]).astype(float)
+    by_label = [_by_label(side, n_categories) for side in sides]
 
-    def per_block(picks):
-        return _cohen_draws(picks, agree, *by_label)
+    def per_block(idx):
+        drawn = _multiplicities(pair_of_item[idx], pairs.size)
+        return _cohen_draws(drawn, alike, *by_label, n)
 
     ci_low, ci_high, usable, resampled = _kappa_interval(
-        per_block, n, np.unique(first * n_categories + second).size,
-        2 * n_categories, confidence, n_boot, seed,
+        per_block, n, pairs.size, 2 * n_categories, confidence, n_boot, seed,
     )
 
     return KappaResult(
@@ -1434,7 +1546,8 @@ def fleiss_kappa(
     confidence
         Nominal coverage of the interval, default 0.95.
     n_boot
-        Bootstrap resamples of items, a whole number of at least 1.
+        Bootstrap resamples of items, a whole number of at least 1. The run
+        time grows with it, and the notes give the cost.
     seed
         Seeds the bootstrap. Set it in anything you publish. It takes
         None, a non-negative whole number, or a numpy SeedSequence or
@@ -1454,6 +1567,17 @@ def fleiss_kappa(
     as ``cohens_kappa`` for resamples that have no kappa. Fewer than two
     distinct rating patterns, where an item's pattern is how many of its
     ratings fell in each category, gives no interval.
+
+    On large data the interval is most of the run time. The bootstrap draws
+    ``n_boot`` resamples of all the items, so its time grows with the number
+    of items times ``n_boot``. At the default of 1,000 resamples, 100,000
+    items with three ratings each took about 2.5 seconds on one machine, where
+    everything else took about 0.2. ``n_boot=100`` took about 0.4 seconds,
+    and its bounds moved about three times as much from seed to seed. The
+    interval cannot be switched off. At 95%, fewer than 40 resamples leave
+    less than one in each tail, and the summary says so. The resamples are
+    drawn in blocks, so memory stays about the same however large ``n_boot``
+    is.
 
     The interval runs a little narrow on small samples. In
     ``examples/small_n_agreement_coverage_study.py``, three raters on two
@@ -1502,7 +1626,8 @@ def fleiss_kappa(
         else (observed - expected) / (1 - expected)
     )
 
-    def per_block(picks):
+    def per_block(idx):
+        picks = _multiplicities(idx, n_items)
         return _fleiss_draws(
             picks, agreement, units.resampled_marginals(picks), m
         )
@@ -1541,9 +1666,9 @@ def _kappa_interval(per_block, n_items, n_patterns, width, confidence,
     ratings differ from each other. Perfect agreement on two categories is
     two patterns, so it is resampled. Below two patterns every resample is
     the same data, so nothing is drawn. ``per_block`` maps a block of
-    multiplicity rows to kappas, NaN where a resample has every rating in
-    one category. Those are dropped, and past the share ``rater_agreement``
-    allows the interval is refused.
+    resamples, one row of drawn items each, to kappas, NaN where a resample
+    has every rating in one category. Those are dropped, and past the share
+    ``rater_agreement`` allows the interval is refused.
     """
     if n_patterns < 2:
         return float("nan"), float("nan"), 0, False
@@ -1554,7 +1679,7 @@ def _kappa_interval(per_block, n_items, n_patterns, width, confidence,
     for start in range(0, n_boot, block):
         size = min(block, n_boot - start)
         idx = rng.integers(0, n_items, size=(size, n_items))
-        draws[start:start + size] = per_block(_multiplicities(idx, n_items))
+        draws[start:start + size] = per_block(idx)
 
     good = draws[np.isfinite(draws)]
     usable = int(good.size)
@@ -1574,20 +1699,25 @@ def _kappa_from(observed, expected, defined) -> np.ndarray:
 
 
 def _by_label(codes: np.ndarray, n_categories: int):
-    """Which items one rater gave each label, as a sparse (label, item)
-    matrix. It holds one entry an item, however many labels there are."""
+    """Which pairs of labels hold each label on one side, as a sparse
+    (label, pair) matrix. It holds one entry a pair, however many labels
+    there are."""
     n = codes.size
     return _sparse.csr_matrix(
         (np.ones(n), (codes, np.arange(n))), shape=(n_categories, n)
     )
 
 
-def _cohen_draws(picks, agree, first_by_label, second_by_label) -> np.ndarray:
-    """Cohen's kappa for each row of item multiplicities."""
-    n = agree.size
-    first = (first_by_label @ picks.T).T
-    second = (second_by_label @ picks.T).T
-    observed = (picks @ agree) / n
+def _cohen_draws(drawn, alike, first_by_label, second_by_label,
+                 n) -> np.ndarray:
+    """Cohen's kappa for each resample of n items.
+
+    ``drawn`` counts how often each pair of labels came up, one row a
+    resample, and ``alike`` is 1 for a pair whose two labels match.
+    """
+    first = (first_by_label @ drawn.T).T
+    second = (second_by_label @ drawn.T).T
+    observed = (drawn @ alike) / n
     expected = (first * second).sum(axis=1) / (n * n)
     defined = ((first + second) > 0).sum(axis=1) >= 2
     return _kappa_from(observed, expected, defined)

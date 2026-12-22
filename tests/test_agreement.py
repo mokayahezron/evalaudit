@@ -5619,3 +5619,271 @@ def test_a_column_built_from_a_mixed_list_is_float64_and_reads_apart():
     assert rater_agreement(frame, bootstrap_ci=False).alpha < 0.5 < (
         rater_agreement(as_objects, bootstrap_ci=False).alpha
     )
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. Python counts True and 1 as equal, and False and 0, so two raters
+# or two items named that way were read as one. Labels already refused the
+# mix. Ids now refuse it in the same style.
+# --------------------------------------------------------------------------
+
+def _named_frame(column, ids):
+    """Twelve items, each graded by two raters, with one id column renamed.
+
+    ``ids`` replaces the first ids of that column in order, and ids from 2
+    up fill the rest, so no two names were meant to be the same."""
+    names = list(ids) + list(range(2, 14 - len(ids)))
+    if column == "rater_id":
+        # Raters ids[0] and ids[1] take turns beside rater 2.
+        rows = [(i, who, (i * k) % 3 % 2)
+                for k, pair in ((1, names[:2]), (2, names[2:3] * 2))
+                for i in range(12) for who in (pair[i % 2],)]
+    else:
+        # The two items that could merge are graded by different raters, so
+        # nothing else about the frame is wrong.
+        rows = [(name, who, (i * k) % 3 % 2) for i, name in enumerate(names)
+                for k, who in ((1, f"a{i == 1}"), (2, f"b{i == 1}"))]
+    frame = pd.DataFrame(rows, columns=["item_id", "rater_id", "rating"])
+    for position, held in enumerate(("item_id", "rater_id")):
+        cells = np.empty(len(rows), dtype=object)
+        for row, values in enumerate(rows):
+            cells[row] = values[position]
+        frame[held] = pd.Series(cells, dtype=object)
+    return frame
+
+
+@pytest.mark.parametrize("flag, number, shown", [
+    (True, 1, "True (bool) and 1 (int)"),
+    (1, True, "True (bool) and 1 (int)"),
+    (False, 0, "False (bool) and 0 (int)"),
+    (np.True_, np.int64(1), "True (bool) and 1 (int)"),
+    (True, 1.0, "True (bool) and 1.0 (float)"),
+    (("day 1", True), ("day 1", 1),
+     "('day 1', True) (tuple) and ('day 1', 1) (tuple)"),
+    (("day 1", 1), ("day 1", True),
+     "('day 1', True) (tuple) and ('day 1', 1) (tuple)"),
+    (("day 1", np.False_), ("day 1", 0),
+     "('day 1', False) (tuple) and ('day 1', 0) (tuple)"),
+], ids=["true-one", "one-first", "false-zero", "numpy", "float", "tuple",
+        "tuple-one-first", "tuple-numpy"])
+@pytest.mark.parametrize("column", ["item_id", "rater_id"])
+def test_ids_that_mix_booleans_and_numbers_are_refused(
+    column, flag, number, shown
+):
+    frame = _named_frame(column, [flag, number])
+    expected = (
+        f"{column} must not mix booleans with numbers, got {shown}. Convert "
+        f"the column to one type, because True and 1 are equal in Python, "
+        f"and so are False and 0, so two different ids could be read as one."
+    )
+    for call in (lambda: rater_agreement(frame, bootstrap_ci=False),
+                 lambda: fleiss_kappa(frame, n_boot=1)):
+        with pytest.raises(ValueError) as refused:
+            call()
+        assert str(refused.value) == expected
+
+
+@pytest.mark.parametrize("column", ["item_id", "rater_id"])
+def test_ids_of_one_kind_beside_booleans_of_their_own_still_run(column):
+    """Booleans alone are two ids. Tuples that hold a boolean in one and a
+    number in another are apart when anything else in them differs."""
+    pairs = [("a", True), ("b", 1)]
+    count = "n_items" if column == "item_id" else "n_raters"
+    size = 12 if column == "item_id" else 3
+    assert getattr(rater_agreement(
+        _named_frame(column, pairs), bootstrap_ci=False), count) == size
+    # An int and the float equal to it are still one id inside a tuple.
+    merged = _named_frame("rater_id", [("a", 1), ("a", 1.0)])
+    assert rater_agreement(merged, bootstrap_ci=False).n_raters == 2
+    frame = pd.DataFrame({
+        "item_id": [0, 0, 1, 1, 2, 2], "rater_id": ["x", "y"] * 3,
+        "rating": [1, 1, 0, 0, 1, 0],
+    })
+    flags = [True, False] * 3 if column == "rater_id" else None
+    if flags is not None:
+        r = rater_agreement(frame.assign(rater_id=flags), bootstrap_ci=False)
+        assert r.n_raters == 2
+
+
+def test_tuple_labels_that_differ_only_in_true_and_one_are_refused():
+    """The nominal label rule, for a boolean inside a tuple label."""
+    r1 = [("pass", True), ("fail", 0)] * 5
+    r2 = [("pass", 1), ("fail", 0)] * 5
+    with pytest.raises(ValueError, match=re.escape(
+        "r1 and r2 must not mix booleans with numbers at level='nominal', "
+        "got ('pass', True) (tuple) and ('pass', 1) (tuple)."
+    )):
+        cohens_kappa(r1, r2, n_boot=1)
+    # The same tuples with the boolean in both are one label.
+    assert cohens_kappa(r1, r1, n_boot=1).n_categories == 2
+
+
+def test_the_docstring_says_ids_refuse_booleans_beside_numbers():
+    doc = " ".join(rater_agreement.__doc__.split())
+    assert "one that mixes booleans with numbers" in doc
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. The kappa bootstrap counts pairs of labels in place of items, and
+# reads the full table when there are few labels. Every count is a whole
+# number, so the bounds are the same floats a count by item gives.
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("n_items, n_labels, n_boot", [
+    (12, 2, 400), (60, 3, 1000), (150, 16, 300), (150, 17, 300), (90, 80, 200),
+])
+def test_cohens_bounds_are_the_floats_a_count_by_item_gives(
+    n_items, n_labels, n_boot, monkeypatch
+):
+    rng = np.random.default_rng([31, n_items, n_labels])
+    first = rng.integers(0, n_labels, n_items)
+    second = np.where(rng.random(n_items) < 0.6, first,
+                      rng.integers(0, n_labels, n_items))
+
+    # Each resample scored on its own from the counts, in whole numbers.
+    draws = []
+    for row in np.random.default_rng(9).integers(
+        0, n_items, size=(n_boot, n_items)
+    ):
+        a, b = first[row].tolist(), second[row].tolist()
+        if len(set(a) | set(b)) < 2:
+            continue
+        alike = sum(x == y for x, y in zip(a, b))
+        chance = sum(a.count(v) * b.count(v) for v in set(a))
+        observed, expected = alike / n_items, chance / (n_items * n_items)
+        draws.append((observed - expected) / (1 - expected))
+    # The tail share as a float, since 2.5 is not quite 100 * (1 - 0.95) / 2.
+    tail = (1 - 0.95) / 2
+    low = np.percentile(draws, 100 * tail)
+    high = np.percentile(draws, 100 * (1 - tail))
+
+    import evalaudit.agreement as agreement
+    for budget in (4_000_000, 1):
+        # One block that holds every resample, and one block for each.
+        monkeypatch.setattr(agreement, "_BLOCK_BUDGET", budget)
+        r = cohens_kappa(first, second, n_boot=n_boot, seed=9)
+        assert (r.ci_low, r.ci_high) == (low, high)
+        assert r.n_boot_usable == len(draws)
+
+
+# Nine labels and more are where the order of the table in memory changes how
+# a sum over labels rounds.
+@pytest.mark.parametrize("n_labels, n_items", [
+    (2, 400), (5, 400), (9, 40), (16, 40), (16, 400),
+])
+def test_the_full_table_and_the_sparse_one_give_the_same_floats(
+    n_labels, n_items, monkeypatch
+):
+    import evalaudit.agreement as agreement
+
+    rng = np.random.default_rng([5, n_labels, n_items])
+    truth = rng.integers(0, n_labels, n_items)
+    arr = np.where(rng.random((3, n_items)) < 0.7, truth,
+                   rng.integers(0, n_labels, (3, n_items))) / 10
+    frame = to_long(arr)
+
+    def figures():
+        yield fleiss_kappa(frame, n_boot=200, seed=4)
+        for level in LEVELS:
+            r = rater_agreement(frame, level=level, n_boot=200, seed=4)
+            yield r.alpha, r.ci_low, r.ci_high, r.n_boot_usable
+
+    assert agreement._FEW_VALUES == 16
+    full = list(figures())
+    monkeypatch.setattr(agreement, "_FEW_VALUES", 0)
+    assert list(figures()) == full
+
+
+def test_the_full_table_is_built_only_when_it_fits_the_block_budget(
+    monkeypatch
+):
+    import evalaudit.agreement as agreement
+
+    built = []
+    table = agreement._Units.counts.func
+    monkeypatch.setattr(agreement._Units, "counts", property(
+        lambda units: built.append(units.n_units) or table(units)
+    ))
+    frame = _full_frame(n_raters=3, n_items=40)
+    n_values = frame["rating"].nunique()
+    monkeypatch.setattr(agreement, "_BLOCK_BUDGET", 40 * n_values)
+    fits = fleiss_kappa(frame, n_boot=5, seed=1)
+    assert built and set(built) == {40}
+    built.clear()
+    monkeypatch.setattr(agreement, "_BLOCK_BUDGET", 40 * n_values - 1)
+    assert fleiss_kappa(frame, n_boot=5, seed=1) == fits
+    assert not built
+
+
+@pytest.mark.parametrize("kappa", [cohens_kappa, fleiss_kappa])
+def test_the_kappa_docstrings_say_what_the_interval_costs(kappa):
+    doc = " ".join(kappa.__doc__.split())
+    assert "grows with the number of items times ``n_boot``" in doc
+    assert "At the default of 1,000 resamples, 100,000 items " in doc
+    assert "``n_boot=100`` took about" in doc
+    assert "The interval cannot be switched off" in doc
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. A frozenset is one id, as a tuple is, and frozenset({True}) equals
+# frozenset({1}). Two raters named that way were read as one.
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("flag, number, shown", [
+    (frozenset({True}), frozenset({1}),
+     "frozenset({True}) (frozenset) and frozenset({1}) (frozenset)"),
+    (frozenset({1}), frozenset({True}),
+     "frozenset({True}) (frozenset) and frozenset({1}) (frozenset)"),
+    (("day 1", frozenset({np.False_})), ("day 1", frozenset({0})), None),
+    (frozenset({("a", True), "x"}), frozenset({"x", ("a", 1)}), None),
+], ids=["set", "set-one-first", "set-in-a-tuple", "tuple-in-a-set"])
+@pytest.mark.parametrize("column", ["item_id", "rater_id"])
+def test_set_ids_that_differ_only_in_true_and_one_are_refused(
+    column, flag, number, shown
+):
+    assert flag == number and len({flag, number}) == 1
+    frame = _named_frame(column, [flag, number])
+    with pytest.raises(ValueError) as refused:
+        rater_agreement(frame, bootstrap_ci=False)
+    text = str(refused.value)
+    assert text.startswith(f"{column} must not mix booleans with numbers, got ")
+    if shown is not None:
+        assert f"got {shown}. Convert the column to one type" in text
+
+
+def test_set_ids_that_are_apart_or_alike_still_run():
+    """Sets that are not equal never merge. Equal ones that hold a boolean
+    in the same place are one id, however they were built."""
+    apart = _named_frame("rater_id", [frozenset({"a", True}),
+                                      frozenset({"b", 1})])
+    assert rater_agreement(apart, bootstrap_ci=False).n_raters == 3
+    alike = _named_frame("rater_id", [frozenset({True, "a", 2}),
+                                      frozenset({2, "a", True})])
+    assert rater_agreement(alike, bootstrap_ci=False).n_raters == 2
+    # 1 and 9 share a slot, so these two list their members in the order they
+    # were added. Read side by side, True would stand against 9.
+    one, two = frozenset([True, 9]), frozenset([9, True])
+    assert one == two and list(one) != list(two)
+    crossed = _named_frame("rater_id", [one, two])
+    assert rater_agreement(crossed, bootstrap_ci=False).n_raters == 2
+    whole = _named_frame("rater_id", [frozenset({1, "a"}),
+                                      frozenset({"a", 1.0})])
+    assert rater_agreement(whole, bootstrap_ci=False).n_raters == 2
+
+
+def test_set_ratings_that_differ_only_in_true_and_one_are_refused():
+    """The nominal label rule, for a boolean inside a set."""
+    def graded(first, second):
+        cells = np.empty(20, dtype=object)
+        for row in range(20):
+            cells[row] = (first, second)[row % 2] if row < 10 else "x"
+        return pd.DataFrame({
+            "item_id": np.repeat(range(10), 2), "rater_id": ["a", "b"] * 10,
+            "rating": [frozenset({0}) if c == "x" else c for c in cells],
+        })
+    yes, one = frozenset({"pass", True}), frozenset({"pass", 1})
+    with pytest.raises(ValueError, match=re.escape(
+        "rating must not mix booleans with numbers at level='nominal', got "
+    )):
+        rater_agreement(graded(yes, one), bootstrap_ci=False)
+    assert rater_agreement(graded(yes, yes), bootstrap_ci=False).alpha == 1.0

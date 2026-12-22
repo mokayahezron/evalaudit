@@ -31,9 +31,9 @@ McNemar's test, and on independent data the pooled two-proportion z test.
 The verdict compare_paired and audit print reads a score interval instead.
 On independent 0/1 data compare_independent also checks a winner against
 Fisher's exact test, so a plain winner comes up less often than the
-figure says. Up to 10,000 items per group the summary gives the chance of
-a plain winner too, summed over every table. See the Notes on
-:func:`detectable_effect` for how these relate.
+interval clears zero. On an even total, up to 10,000 items per group, the
+summary gives the chance of a plain winner too, summed over every table. See
+the Notes on :func:`detectable_effect` for how these relate.
 """
 
 from __future__ import annotations
@@ -50,7 +50,8 @@ from scipy import optimize as _optimize
 from scipy import stats as _stats
 
 from ._types import PowerResult, _independent_way
-from .compare import _EXACT_BELOW, _NEAR_THE_LEVEL, _fisher_counts_p
+from .compare import _EXACT_BELOW, _NEAR_THE_LEVEL
+from .compare import _fisher_counts_p, _mcnemar_counts_p
 
 __all__ = ["detectable_effect", "min_sample_size"]
 
@@ -240,7 +241,8 @@ def detectable_effect(
     For independent 0/1 data the score interval in compare_independent is
     built from the pooled z statistic, so at a confidence of 1 - alpha it
     clears zero exactly when that test rejects. The power figure is still a
-    normal approximation to that test, so it is the interval's figure.
+    normal approximation to that test, so it is the interval's figure, and
+    the interval can clear zero more or less often than it says.
     compare_independent names a plain winner only when Fisher's exact test
     rejects as well, and that happens less often. With 58 items in each
     group, pass rates of 50% and 75% and a 5% level, the interval clears
@@ -249,8 +251,11 @@ def detectable_effect(
     smallest difference, summed over every table the two groups could
     produce. It is None on an odd total, which does not split into equal
     groups, and above 10,000 items per group, where the sum takes too
-    long. The summary then says plainly that the figures are the
-    interval's and that a plain winner has somewhat less power.
+    long. The summary then says that the figures are the interval's and
+    that the chance of a plain winner is not worked out. The chance can sit
+    on either side of the power asked for. With 10,001 items in each group
+    against a 0% baseline and 90% power, a plain winner comes up 95.0% of
+    the time at the smallest difference.
 
     On an independent design ``n`` is the total, and the power is computed
     at n / 2 items per group, the even split. An odd total cannot split
@@ -261,12 +266,27 @@ def detectable_effect(
 
     The test is two-sided, so on an independent design both ways are
     searched. A rise can go up to 1 - baseline and a drop down to the
-    baseline. Pass rates nearer 50% vary more, so a change away from 50%
-    has more power than the same change toward it. The figure reported is
-    the smaller of the two, with its way in ``direction``. Against a 96%
+    baseline. Pass rates nearer 50% vary more, so on the approximation a
+    change away from 50% has more power than the same change toward it. The
+    figure reported is the smaller of the two, with its way in
+    ``direction``. Against a 96%
     baseline 200 items cannot reach 80% power with a rise, since only 4
     points are left, and they reach it with a drop of about 11.75 points.
     Only when neither way reaches the power is nothing attainable.
+
+    That verdict is the normal approximation's too, and on small groups the
+    approximation can fall short where the test does not. With 10 items in
+    each group and the defaults, nothing is attainable. Summed over every
+    table, the interval clears zero on 82.8% of samples at 50 points and a
+    plain winner comes up on 62.3%. A plain winner can reach the power as
+    well. With 16 in each group and 95% power nothing is attainable, and a
+    plain winner comes up on 96.2% of samples at 50 points. So the summary
+    says the limit is the approximation's, there and where only one way is
+    out of reach. On an even total up to 10,000 items per group it also says
+    so where a plain winner reaches the power at the largest change. On an
+    odd total it says that chance is not worked out. With 27 items and 90%
+    power nothing is attainable, and a plain winner comes up at least 91.0%
+    of the time at 50 points.
 
     Examples
     --------
@@ -434,7 +454,9 @@ def min_sample_size(
     the study there looked at, so it can need a few more pairs than this.
     At other powers and levels the size can be too low or too high. A
     difference of 0.197 at 90% power, a 5% level and a 20% rate is sized at
-    50 pairs, and 46 pairs already give the shipped test 90%.
+    50 pairs, and 46 pairs already give the shipped test 90%. A 5-point
+    difference at the defaults is sized at 940 pairs, and the shipped test
+    has a power of 0.784 there. The summary asks for room above the size.
 
     A paired size is never below the fewest discordant pairs on which the
     shipped test can reject, 6 at a 5% level and 8 at 1%. At a level
@@ -458,8 +480,8 @@ def min_sample_size(
     pooled z statistic and clears zero exactly when that test rejects at a
     confidence of 1 - alpha. So the size is the interval's.
     compare_independent names a plain winner only when Fisher's exact test
-    rejects as well, so a plain winner has somewhat less power at this
-    size. Up to 10,000 items per group ``plain_winner_power`` gives its
+    rejects as well, so a plain winner comes up less often than the interval
+    clears zero. Up to 10,000 items per group ``plain_winner_power`` gives its
     chance at the size and difference, summed over every table, and the
     summary prints it. A 25-point rise from 50% at 80% power is sized at
     58 per group, where a plain winner comes up 74.3% of the time.
@@ -666,7 +688,9 @@ def _mcnemar_p(b, c) -> np.ndarray:
     rule in compare_paired written for arrays. It is the exact two-sided
     binomial below _EXACT_BELOW discordant pairs, the continuity-corrected
     chi-square from there, and 1 when no pair is discordant. A test checks
-    it against compare_paired table by table.
+    it against compare_paired table by table. compare_paired also settles
+    an exact p-value near its level, which :func:`_first_rejecting` does
+    for these.
     """
     b, c = np.broadcast_arrays(np.asarray(b, dtype=np.int64),
                                np.asarray(c, dtype=np.int64))
@@ -693,9 +717,11 @@ def _first_rejecting(counts: np.ndarray, alpha: float) -> np.ndarray:
     win lowers the p-value, under the exact test and under the chi-square,
     so the wins that reject run from this number up to the count. It is the
     count plus one where no split rejects. Every count is searched by
-    halving at once.
+    halving at once. An exact p-value within _NEAR_THE_LEVEL of alpha is
+    settled against it in integers, as compare_paired settles it.
     """
     m = np.asarray(counts, dtype=np.int64)
+    exact_level = _as_written(alpha)
     low = m // 2 + 1
     high = m + 1
     while True:
@@ -703,7 +729,16 @@ def _first_rejecting(counts: np.ndarray, alpha: float) -> np.ndarray:
         if open_.size == 0:
             return low
         middle = (low[open_] + high[open_]) // 2
-        rejects = _mcnemar_p(middle, m[open_] - middle) < alpha
+        losses = m[open_] - middle
+        p = _mcnemar_p(middle, losses)
+        rejects = p < alpha
+        near = (m[open_] < _EXACT_BELOW) & (
+            np.abs(p - alpha) <= _NEAR_THE_LEVEL * alpha
+        )
+        for i in np.flatnonzero(near):
+            rejects[i] = _mcnemar_counts_p(
+                int(middle[i]), int(losses[i]), alpha, exact_level
+            ) < alpha
         high[open_] = np.where(rejects, middle, high[open_])
         low[open_] = np.where(rejects, low[open_], middle + 1)
 
@@ -1234,6 +1269,12 @@ _PLAIN_GROUPS = 10_000
 # group, so memory stays bounded at the largest groups.
 _PLAIN_ROWS = 512
 
+# The chance is worked out in exact arithmetic only up to this many items
+# per group. At this size it took up to a second and a half on the settings
+# timed. It runs only on a chance within _NEAR_THE_TARGET of the target,
+# which is rare.
+_EXACT_PLAIN_GROUPS = 750
+
 
 def _plain_figure(n: int, baseline: float, difference: float,
                   direction: Optional[str], alpha: float) -> Optional[float]:
@@ -1273,9 +1314,9 @@ def _plain_winner_power(m: int, low: float, high: float,
 
     The sum runs over the counts of passes in each group, leaving out the
     counts at each end that carry under 1e-20 of the chance. That can only
-    lower the figure, by at most about 4e-20. For each total of passes,
-    Fisher's test rejects from some count in the leading group upward,
-    which :func:`_fisher_firsts` finds for every total at once.
+    lower the figure, by at most about 4e-20. Rounding in floating point
+    can move it either way, so :func:`_plain_reaches` settles a figure near
+    a target.
     """
     high_first, high_last = _kept_counts(m, high)
     low_first, low_last = _kept_counts(m, low)
@@ -1283,11 +1324,29 @@ def _plain_winner_power(m: int, low: float, high: float,
     lows = np.arange(low_first, low_last + 1)
     high_weights = _stats.binom.pmf(highs, m, high)
     low_weights = _stats.binom.pmf(lows, m, low)
-    least = int(high_first + low_first)
-    firsts = _fisher_firsts(
-        m, np.arange(least, int(high_last + low_last) + 1), alpha
-    )
     total = 0.0
+    for start, plain in _plain_tables(m, highs, lows, alpha):
+        total += float(np.sum(
+            high_weights[start:start + _PLAIN_ROWS, None]
+            * low_weights[None, :] * plain
+        ))
+    return total
+
+
+def _plain_tables(m: int, highs: np.ndarray, lows: np.ndarray, alpha: float):
+    """Which tables of two groups of m name a plain winner, in blocks.
+
+    ``highs`` are the counts of passes in the leading group and ``lows``
+    those in the other, each running up by one. Each block is the row it
+    starts at and a table of True and False, one row for each count in the
+    leading group. For each total of passes, Fisher's test rejects from
+    some count in the leading group upward, which :func:`_fisher_firsts`
+    finds for every total at once.
+    """
+    least = int(highs[0] + lows[0])
+    firsts = _fisher_firsts(
+        m, np.arange(least, int(highs[-1] + lows[-1]) + 1), alpha
+    )
     for start in range(0, highs.size, _PLAIN_ROWS):
         h = highs[start:start + _PLAIN_ROWS, None].astype(float)
         k = lows[None, :].astype(float)
@@ -1299,14 +1358,115 @@ def _plain_winner_power(m: int, low: float, high: float,
             z = (p1 - p2) / se
             p = np.where(se == 0, 1.0, 2 * _stats.norm.sf(np.abs(z)))
         sums = (highs[start:start + _PLAIN_ROWS, None] + lows[None, :])
-        plain = (h > k) & (p < alpha) & (
+        yield start, (h > k) & (p < alpha) & (
             highs[start:start + _PLAIN_ROWS, None] >= firsts[sums - least]
         )
-        total += float(np.sum(
-            high_weights[start:start + _PLAIN_ROWS, None]
-            * low_weights[None, :] * plain
-        ))
-    return total
+
+
+@functools.lru_cache(maxsize=64)
+def _exact_plain_winner_power(m: int, baseline: float, difference: float,
+                              direction: str, alpha: float) -> Fraction:
+    """:func:`_plain_winner_power` as an exact fraction.
+
+    The baseline and the difference are read as the decimals they were
+    written as, by :func:`_as_written`, and the other rate is their exact
+    sum or difference. The largest rise a baseline leaves room for is worked
+    out in floats as 1.0 - baseline, which is 0.19999999999999996 on a
+    baseline of 0.8. So a rise at or above that float puts the other rate at
+    exactly 1, as it does in the float sum. The tables are the ones
+    :func:`_plain_tables` picks, as in the float sum, and only the chances
+    are exact. Over a common denominator each count's chance is a whole
+    number. A test checks the result against a sum over every table in
+    fractions.
+    """
+    base, step = _as_written(baseline), _as_written(difference)
+    if direction == "drop":
+        low, high = max(base - step, Fraction(0)), base
+    elif difference >= 1.0 - baseline:
+        low, high = base, Fraction(1)
+    else:
+        low, high = base, min(base + step, Fraction(1))
+    den = math.lcm(low.denominator, high.denominator)
+    high_weights, low_weights = (
+        _whole_weights(m, int(rate * den), den) for rate in (high, low)
+    )
+    # The chance of k or fewer passes in the lower group, as whole numbers.
+    below = [0]
+    for weight in low_weights:
+        below.append(below[-1] + weight)
+    counts = np.arange(m + 1)
+    total = 0
+    for start, plain in _plain_tables(m, counts, counts, alpha):
+        # Each row's tables are read as runs of counts next to each other.
+        edge = np.zeros((plain.shape[0], 1), dtype=np.int8)
+        turns = np.diff(np.hstack([edge, plain.astype(np.int8), edge]))
+        first, last = np.argwhere(turns == 1), np.argwhere(turns == -1)
+        for (row, begin), (_, end) in zip(first.tolist(), last.tolist()):
+            total += high_weights[start + row] * (below[end] - below[begin])
+    return Fraction(total, den ** (2 * m))
+
+
+def _whole_weights(m: int, passes: int, den: int) -> list:
+    """The binomial chance of each count out of m at a rate of passes / den,
+    times den ** m, which is a whole number."""
+    fails = den - passes
+    powers = [1]
+    for _ in range(m):
+        powers.append(powers[-1] * fails)
+    weights, term = [], 1
+    for k in range(m + 1):
+        weights.append(term * powers[m - k])
+        term = term * passes * (m - k) // (k + 1)
+    return weights
+
+
+def _plain_reaches(m: int, baseline: float, difference: float,
+                   direction: str, alpha: float, target: float,
+                   power: float) -> bool:
+    """Whether the chance of a plain winner reaches the target.
+
+    power is :func:`_plain_figure` at these settings. It is settled the way
+    :func:`_shipped_reaches` settles the paired power. Within
+    _NEAR_THE_TARGET of the target it is worked out again exactly, and a
+    tie reaches the target as it was written. On 4 items per group against
+    a baseline of 0% the chance at 95 points is 0.95 ** 4, which is exactly
+    0.81450625, and the float sum came out a hair under that. Above
+    _EXACT_PLAIN_GROUPS items per group the float figure decides.
+    """
+    if (m > _EXACT_PLAIN_GROUPS
+            or not abs(power - target) <= _NEAR_THE_TARGET):
+        return bool(power >= target)
+    exact = _exact_plain_winner_power(
+        m, float(baseline), float(difference), direction, float(alpha)
+    )
+    return exact >= _as_written(target)
+
+
+def _plain_at_the_limit(n: int, baseline: float, way: str, alpha: float,
+                        target: float) -> tuple[Optional[float], bool]:
+    """The chance of a plain winner at the largest rise or drop a baseline
+    leaves room for, and whether it reaches the target.
+
+    A pass more for the leading group, or one fewer for the other, never
+    takes a plain winner away. So a plain winner comes up more often the
+    further apart the two rates are, and no smaller change that way gives
+    more than this. The summary reads it where the normal approximation puts
+    every change that way out of reach.
+
+    (None, False) where the chance is not worked out. That is where
+    :func:`_plain_figure` gives none, and on a result built by hand whose
+    level, baseline or power is not one the sum can use.
+    """
+    if not (0.0 < alpha < 1.0 and 0.0 <= baseline <= 1.0
+            and math.isfinite(target) and n >= 2):
+        return None, False
+    room = baseline if way == "drop" else 1.0 - baseline
+    chance = _plain_figure(n, baseline, room, way, alpha)
+    if chance is None:
+        return None, False
+    return chance, _plain_reaches(
+        n // 2, baseline, room, way, alpha, target, chance
+    )
 
 
 def _kept_counts(m: int, rate: float) -> tuple[int, int]:

@@ -1132,7 +1132,8 @@ def test_a_reach_that_prints_as_one_point_is_singular():
         "This eval ran 746 paired comparisons. At 80% power and a 5% "
         "significance level the smallest difference it could have found is 1 "
         "point. A smaller difference could still reach significance here, "
-        "with a chance below 80%. At a 1.1% discordance rate that is about 8 "
+        "with a chance below 80% on the normal approximation. At a 1.1% "
+        "discordance rate that is about 8 "
         "discordant pairs, and McNemar reads only those. The rest of the "
         "items agree across both systems and carry no information about which "
         "one is better. This is the standard normal approximation for "
@@ -1143,6 +1144,10 @@ def test_a_reach_that_prints_as_one_point_is_singular():
     # Changed after the final review. A 1.05% rate is below the 2% to 90%
     # the study measured, so the summary no longer calls this a floor. The
     # 8 discordant pairs get the caution for few pairs.
+    # Changed in 0.7.0. Outside those rates the bound on a smaller difference
+    # is given as the approximation's too. The test evalaudit runs has 79.4%
+    # just under this difference, so the bound held for it here. On 39 pairs
+    # at a 30% rate and 90% power it does not.
 
 
 def test_an_unreachable_difference_of_one_point_is_singular():
@@ -1985,8 +1990,12 @@ def test_a_near_ceiling_baseline_finds_a_drop():
         f"found is a drop of {drop * 100:.1f} points."
     ) in text
     assert (
-        "No rise reaches 80% power here, since a 96% baseline leaves room "
-        "for a rise of at most 4 points."
+        # Changed in 0.7.0. The limit is the normal approximation's, and the
+        # summary names it. A plain winner can reach the power one way where
+        # the approximation does not, as it does with 21 items in each group
+        # and a 30% baseline.
+        "On the normal approximation no rise reaches 80% power here, since a "
+        "96% baseline leaves room for a rise of at most 4 points."
     ) in text
 
 
@@ -2070,9 +2079,15 @@ def test_no_difference_either_way_at_a_tiny_size():
     assert r.direction is None
     text = r.summary()
     assert (
+        # Changed in 0.7.0. It read "So no difference of any size reaches that
+        # power here." The score interval does reach it. Two passes of two
+        # against none of two give z = 2, past 1.96, and at a drop of 95
+        # points that table comes up 0.95 squared of the time, 90.25%. The
+        # normal approximation alone puts it out of reach.
         "A 95% baseline leaves room for a rise of at most 5 points and a "
-        "drop of at most 95 points, and neither reaches 80% power with this "
-        "many items. So no difference of any size reaches that power here."
+        "drop of at most 95 points. On the normal approximation neither "
+        "reaches 80% power with this many items, so on that approximation no "
+        "difference of any size reaches it here."
     ) in text
     assert NULL_SAYS_LITTLE in text
 
@@ -2082,9 +2097,11 @@ def test_no_difference_from_an_end_of_the_scale_at_a_tiny_size():
     assert math.isnan(_directional_root(2, 0.0, +1))
     assert not r.attainable
     assert (
+        # Changed in 0.7.0. The summary says the limit is the normal
+        # approximation's, in the same words at every size.
         "A 0% baseline leaves room for a rise of at most 100 points and none "
-        "for a drop, and that rise does not reach 80% power with this many "
-        "items."
+        "for a drop. On the normal approximation that rise does not reach "
+        "80% power with this many items"
     ) in r.summary()
 
 
@@ -2128,9 +2145,11 @@ def test_min_sample_size_names_the_direction_it_sizes():
     ))
     text = low.summary()
     assert text.startswith("To detect a 5-point rise at 80% power")
+    # Changed in 0.7.0. On small groups the tables can rank the two ways the
+    # other way round, so the sentence names the approximation it holds on.
     assert (
-        "A drop of the same size would have more power, since pass rates "
-        "further from 50% vary less."
+        "On the normal approximation a drop of the same size would have more "
+        "power, since pass rates further from 50% vary less."
     ) in text
     m = low.n_per_group
     assert power_proportions_2indep(-0.05, 0.3, m, return_results=False) \
@@ -2139,8 +2158,8 @@ def test_min_sample_size_names_the_direction_it_sizes():
     high = min_sample_size(0.05, baseline=0.7, paired=False)
     assert high.direction == "rise"
     assert (
-        "A drop of the same size would have less power, since pass rates "
-        "nearer 50% vary more."
+        "On the normal approximation a drop of the same size would have less "
+        "power, since pass rates nearer 50% vary more."
     ) in high.summary()
     m = high.n_per_group
     assert power_proportions_2indep(-0.05, 0.7, m, return_results=False) \
@@ -3294,10 +3313,14 @@ def test_with_no_margin_an_effect_past_the_run_is_underpowered(effect, reached):
             ((z + z_beta * math.sqrt(1 - effect**2)) / effect) ** 2
         )
         assert needed == 16
+        # Changed in 0.7.0. The size is the approximation's, and the shipped
+        # test can need more pairs, so the advice asks for room above it.
         assert (
             _PAST_THE_RUN_AT_30 + " Finding an effect of 99.95 points at 30% "
-            "power would take roughly 16 paired comparisons. Size the next "
-            "run off that figure before grading anything."
+            "power would take roughly 16 paired comparisons. That size comes "
+            "from the normal approximation. The test evalaudit runs can need "
+            "more pairs, so size the next run with room above it before "
+            "grading anything."
         ) in f.detail
 
 
@@ -3558,12 +3581,15 @@ def test_an_out_of_reach_finding_on_too_few_pairs_does_not_ask_for_the_rate():
     assert _every_rate(3) in f.detail
     assert "Supply the rate" not in f.detail
     assert "would not change this" not in f.detail
+    # Changed in 0.7.0. The shipped test can need more pairs than
+    # min_sample_size gives, so the advice asks for room above its size.
     assert f.detail.endswith(
         "Check the effect of interest against the discordance rate in the "
         "summary above. Even at a rate that allows an effect this size, this "
         "eval has too few pairs for any difference to reach 80% power. "
         "Restate the effect, or, if you expect a rate at least that large, "
-        "size a larger eval with min_sample_size at that rate."
+        "size a larger eval with room above the size min_sample_size gives at "
+        "that rate."
     )
 
 
@@ -5186,6 +5212,15 @@ _NO_PLAIN_FIGURE = (
     " So these figures are the interval's, and a plain winner has somewhat "
     "less power."
 )
+_ODD_TOTAL = (
+    " So these figures are the interval's. The chance of a plain winner is "
+    "not worked out here, since an odd total does not split into equal "
+    "groups."
+)
+_LARGE_TOTAL = (
+    " So these figures are the interval's. The chance of a plain winner is "
+    "not worked out above 10,000 items in each group."
+)
 
 
 def _fisher_fraction_by_hand(k1, n1, k2, n2):
@@ -5303,21 +5338,24 @@ def test_detectable_effect_gives_the_chance_of_a_plain_winner(n, baseline,
     )
 
 
-@pytest.mark.parametrize("result", [
-    detectable_effect(101, paired=False),
-    detectable_effect(2_000_000, paired=False),
-    detectable_effect(4, baseline=0.95, paired=False),
-    min_sample_size(0.01, paired=False),
+# Changed in 0.7.0. Where the chance is not worked out, a plain winner can
+# have more power than the figures, so only the out-of-reach case, where it
+# was summed and falls short, still says it has less.
+@pytest.mark.parametrize("result, ending", [
+    (detectable_effect(101, paired=False), _ODD_TOTAL),
+    (detectable_effect(2_000_000, paired=False), _LARGE_TOTAL),
+    (detectable_effect(4, baseline=0.95, paired=False), _NO_PLAIN_FIGURE),
+    (min_sample_size(0.01, paired=False), _LARGE_TOTAL),
 ], ids=["odd", "large", "out-of-reach", "large-size"])
 def test_without_a_plain_figure_the_summary_says_the_power_is_the_intervals(
-    result
+    result, ending
 ):
     """An odd total splits unevenly, and past the size the sum runs to it
     would take too long. Out of reach there is no difference to sum at."""
     assert result.plain_winner_power is None
     text = result.summary()
     assert _PLAIN_RULE in text
-    assert text.endswith(_NO_PLAIN_FIGURE)
+    assert text.endswith(ending)
 
 
 def test_no_independent_summary_calls_the_interval_the_verdict():
@@ -5372,7 +5410,8 @@ def test_audit_calls_an_independent_eval_large_enough_on_a_plain_winner():
         effect_of_interest=0.3, paired=False, seed=0,
     )
     assert (f.severity, f.title) == ("info", _LARGE_ENOUGH)
-    assert "this check does not work out how much" not in f.detail
+    # Changed in 0.7.0 with the sentence it looks for, in the test below.
+    assert "this check does not work out" not in f.detail
 
 
 def test_audit_says_when_a_plain_winner_is_not_worked_out():
@@ -5387,9 +5426,1056 @@ def test_audit_says_when_a_plain_winner_is_not_worked_out():
         effect_of_interest=0.05, paired=False, seed=0,
     )
     assert (f.severity, f.title) == ("info", _LARGE_ENOUGH)
+    # Changed in 0.7.0. The verdict is the approximation's, and a plain
+    # winner can have more power than that gives, so none is said to have
+    # less. 10,001 items in each group against 0% at 90% power give 95.0%.
     assert (
-        "The verdict that this eval was large enough is the score "
-        "interval's. A plain winner also needs Fisher's exact test, so it "
-        "has somewhat less power at the effect, and at this size this check "
-        "does not work out how much."
+        "The verdict that this eval was large enough is the normal "
+        "approximation's, and at this size this check does not work out the "
+        "chance of a plain winner."
     ) in f.detail
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. Two boundaries settled exactly. The shipped test under 25 pairs at
+# a level equal to one of its p-values, and the chance of a plain winner
+# against the target.
+# --------------------------------------------------------------------------
+
+def _mcnemar_fraction_by_hand(wins, losses):
+    m = wins + losses
+    tail = sum(math.comb(m, i) for i in range(min(wins, losses) + 1))
+    return min(Fraction(2 * tail, 2 ** m), Fraction(1))
+
+
+def test_the_first_rejecting_win_is_exact_at_every_attained_level():
+    """For each count under 25 and each p-value it can give, the fewest
+    wins that reject at a level equal to that p-value. A tie does not
+    reject. On 15 pairs with 11 won the float p-value sat one unit in the
+    last place under the level, and 11 read as rejecting."""
+    from evalaudit.power import _first_rejecting
+
+    levels = 0
+    for m in range(1, 25):
+        for lost in range(m // 2 + 1):
+            alpha = float(_mcnemar_fraction_by_hand(m - lost, lost))
+            level = Fraction(repr(alpha))
+            if not 0 < alpha < 1:
+                continue
+            levels += 1
+            expected = next(
+                (wins for wins in range(m // 2 + 1, m + 1)
+                 if _mcnemar_fraction_by_hand(wins, m - wins) < level),
+                m + 1,
+            )
+            assert _first_rejecting(np.array([m]), alpha)[0] == expected, (
+                m, lost)
+    assert levels > 100
+
+
+def test_the_power_at_an_attained_level_is_compare_paireds():
+    """15 pairs that all differ, at a level equal to the p-value of 11
+    against 4. compare_paired rejects from 12 wins up, and so does the
+    power."""
+    from evalaudit import compare_paired
+    from evalaudit.power import _exact_shipped_power, _shipped_power
+
+    alpha = 0.11846923828125
+    rejecting = [
+        wins for wins in range(8, 16)
+        if compare_paired([1] * wins + [0] * (15 - wins),
+                          [0] * wins + [1] * (15 - wins),
+                          confidence=0.88153076171875).p_value < alpha
+    ]
+    assert rejecting == [12, 13, 14, 15]
+    by_hand = sum(
+        Fraction(math.comb(15, wins)) * Fraction(3, 4) ** wins
+        * Fraction(1, 4) ** (15 - wins) for wins in rejecting
+    )
+    assert _exact_shipped_power(15, 1.0, 0.5, alpha) == by_hand
+    assert _shipped_power(15, 1.0, 0.5, alpha) == pytest.approx(
+        float(by_hand), abs=1e-13)
+
+
+def _plain_fraction_by_hand(m, low, high, alpha):
+    """The chance of a plain winner as an exact fraction, over every table.
+    The two rates are fractions."""
+    return sum(
+        math.comb(m, h) * high ** h * (1 - high) ** (m - h)
+        * math.comb(m, k) * low ** k * (1 - low) ** (m - k)
+        for h in range(m + 1) for k in range(h)
+        if _plain_by_hand(h, k, m, alpha)
+    )
+
+
+@pytest.mark.parametrize("m, baseline, difference, alpha", [
+    (4, "0", "0.95", 0.05), (4, "1", "0.9", 0.05), (6, "0.5", "0.5", 0.05),
+    (9, "0.3", "0.45", 0.1), (9, "0.9", "0.65", 0.1), (12, "0.25", "0.6", 0.05),
+    (25, "0.2", "0.35", 0.05), (7, "0.7", "0.30000000000000004", 0.05),
+])
+def test_the_exact_plain_chance_is_the_sum_over_every_table(
+        m, baseline, difference, alpha):
+    from evalaudit._types import _independent_way
+    from evalaudit.power import _exact_plain_winner_power, _plain_figure
+
+    base, step = Fraction(baseline), Fraction(difference)
+    way = _independent_way(float(baseline), float(difference))
+    if way == "drop":
+        low, high = base - step, base
+    else:
+        low, high = base, min(base + step, Fraction(1))
+    expected = _plain_fraction_by_hand(m, low, high, alpha)
+    got = _exact_plain_winner_power(
+        m, float(baseline), float(difference), way, alpha
+    )
+    assert got == expected
+    assert _plain_figure(2 * m, float(baseline), float(difference), way,
+                         alpha) == pytest.approx(float(expected), abs=1e-14)
+
+
+def _small_audit(m, new, effect, target):
+    """An independent audit of m items a group. The old system passes none
+    and the new one passes ``new``, a margin whose interval holds the effect
+    and is not settled, so the finding reads the design."""
+    return _power_finding(
+        {"new": _zero_one_scores(new, m), "old": _zero_one_scores(0, m)},
+        effect_of_interest=effect, paired=False, power=target, seed=0,
+    )
+
+
+@pytest.mark.parametrize("m, new, effect, target", [
+    (4, 3, 0.94, 0.78074896), (4, 3, 0.95, 0.81450625),
+    (10, 2, 0.5, 0.623046875),
+])
+def test_a_plain_chance_exactly_on_the_target_reaches_it(m, new, effect,
+                                                         target):
+    """The chance equals the target as written. The float sum came out a
+    hair under it, and the finding was critical."""
+    from evalaudit.power import _plain_figure
+
+    exact = _plain_fraction_by_hand(m, Fraction(0), Fraction(repr(effect)),
+                                    0.05)
+    assert exact == Fraction(repr(target))
+    assert _plain_figure(2 * m, 0.0, effect, "rise", 0.05) < target
+    f = _small_audit(m, new, effect, target)
+    assert (f.severity, f.title) == ("info", _LARGE_ENOUGH)
+
+
+@pytest.mark.parametrize("m, new, effect, target", [
+    (10, 1, 0.38, 0.31768697919840844), (10, 3, 0.56, 0.7592967425808034),
+])
+def test_a_plain_chance_a_hair_under_the_target_falls_short(m, new, effect,
+                                                            target):
+    """The float sum reads at or over the target, and the exact chance is
+    under it. The finding prints a figure that reads below the target."""
+    from evalaudit.power import _plain_figure
+
+    exact = _plain_fraction_by_hand(m, Fraction(0), Fraction(repr(effect)),
+                                    0.05)
+    assert 0 < Fraction(repr(target)) - exact < Fraction(1, 10 ** 15)
+    assert _plain_figure(2 * m, 0.0, effect, "rise", 0.05) >= target
+    f = _small_audit(m, new, effect, target)
+    assert f.severity == "critical"
+    shown, goal = re.search(
+        r"a plain winner at the effect comes up ([\d.]+)% of the time, so "
+        r"this eval falls short of ([\d.]+)%\.", f.detail
+    ).groups()
+    assert Fraction(shown) < Fraction(goal)
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. An independent figure is the pooled z test's normal approximation,
+# and the approximation can fall short where the test does not. A summary
+# said "no difference of any size reaches that power here" with 10 items in
+# each group, where the interval clears zero on 82.8% of samples at 50
+# points. The summary now says whose limit that is, and audit reads an
+# independent effect on the chance of a plain winner in both directions.
+# --------------------------------------------------------------------------
+
+def _interval_power_by_hand(m, low_rate, high_rate, alpha):
+    """The chance that the score interval clears zero with the group at
+    ``high_rate`` ahead, which is the pooled z test rejecting."""
+    counts = np.arange(m + 1)
+    h, k = np.meshgrid(counts, counts, indexing="ij")
+    pooled = (h + k) / (2 * m)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        z = (h - k) / m / np.sqrt(pooled * (1 - pooled) * 2 / m)
+        rejects = (h > k) & (2 * stats.norm.sf(np.abs(z)) < alpha)
+    weights = np.outer(stats.binom.pmf(counts, m, high_rate),
+                       stats.binom.pmf(counts, m, low_rate))
+    return float(weights[rejects].sum())
+
+
+_THE_APPROXIMATION = (
+    "The power is for the pooled two-proportion z test, on its normal "
+    "approximation, and the test can reject more or less often than that "
+    "approximation says."
+)
+
+
+@pytest.mark.parametrize("m, baseline, power, alpha, clears", [
+    (10, 0.5, 0.8, 0.05, 0.828), (2, 0.95, 0.8, 0.05, 0.9025),
+    (1, 0.0, 0.8, 0.05, 0.0), (10, 0.6, 0.9, 0.05, 0.945),
+    (15, 0.4, 0.95, 0.01, 0.966),
+])
+def test_out_of_reach_is_the_normal_approximations_verdict(
+        m, baseline, power, alpha, clears):
+    """No change reaches the power on the approximation, or as a plain
+    winner. The interval can still reach it. At the largest change it clears
+    zero on 82.8% of samples at the first setting and on 90.25%, which is
+    0.95 squared, at the second. Each time 80% was asked for."""
+    r = detectable_effect(2 * m, baseline=baseline, power=power, alpha=alpha,
+                          paired=False)
+    assert not r.attainable
+    ends = [(baseline, 1.0), (0.0, baseline)]
+    interval = max(_interval_power_by_hand(m, *end, alpha) for end in ends)
+    assert interval == pytest.approx(clears, abs=5e-4)
+    assert max(_plain_power_by_hand(m, *end, alpha) for end in ends) < power
+    text = r.summary()
+    shown = _rate(power)
+    assert (
+        f" {shown} power with this many items, so on that approximation no "
+        f"difference of any size reaches it here. Summed over the tables "
+        f"these groups could produce, a plain winner falls short of {shown} "
+        f"at every difference too. {NULL_SAYS_LITTLE}"
+    ) in text
+    assert ". On the normal approximation " in text
+    assert "So no difference of any size" not in text
+    assert _THE_APPROXIMATION in text
+    assert text.endswith(_NO_PLAIN_FIGURE)
+
+
+@pytest.mark.parametrize("m, baseline, power, alpha, where, smaller", [
+    (16, 0.5, 0.95, 0.05, "a rise or drop of 50 points", "change"),
+    (19, 0.5, 0.9, 0.01, "a rise or drop of 50 points", "change"),
+    (17, 0.4, 0.95, 0.01, "a rise of 60 points", "rise"),
+    (17, 0.6, 0.95, 0.01, "a drop of 60 points", "drop"),
+    # Both ways reach it here, and the better one is named.
+    (20, 0.48, 0.99, 0.05, "a rise of 52 points", "rise"),
+    (20, 0.52, 0.99, 0.05, "a drop of 52 points", "drop"),
+])
+def test_out_of_reach_says_where_a_plain_winner_reaches_the_power(
+        m, baseline, power, alpha, where, smaller):
+    """The largest change gives a plain winner its best chance, and there it
+    comes up at least as often as was asked for. 0.6.0 said that no
+    difference of any size reaches the power, and that a null result says
+    little."""
+    r = detectable_effect(2 * m, baseline=baseline, power=power, alpha=alpha,
+                          paired=False)
+    assert not r.attainable and r.plain_winner_power is None
+    best = max(_plain_power_by_hand(m, baseline, 1.0, alpha),
+               _plain_power_by_hand(m, 0.0, baseline, alpha))
+    assert best >= power
+    text = r.summary()
+    assert (
+        f" {_rate(power)} power with this many items, so on that "
+        f"approximation no difference of any size reaches it here. Summed "
+        f"over the tables these groups could produce, a plain winner does "
+        f"better than that. It comes up {_rate(best)} of the time at {where}, "
+        f"and less often at any smaller {smaller}."
+    ) in text
+    assert NULL_SAYS_LITTLE not in text
+    assert "falls short" not in text
+    # The closing sentence would say a plain winner has less power than the
+    # figures here, and it has more.
+    assert _NO_PLAIN_FIGURE not in text
+    assert text.endswith(_PLAIN_RULE)
+
+
+def test_a_tie_at_the_largest_change_reaches_the_power():
+    """15 items in each group and 50 points. One group passes every item, so
+    the chance of a plain winner is a sum of binomial counts over 2 ** 15.
+    A target of exactly that is reached, and one float above it is not."""
+    chance = Fraction(sum(
+        math.comb(15, k) for k in range(15) if _plain_by_hand(15, k, 15, 0.05)
+    ), 2 ** 15)
+    target = float(chance)
+    assert Fraction(repr(target)) == chance
+    for power, reached in ((target, True), (math.nextafter(target, 1), False)):
+        r = detectable_effect(30, power=power, paired=False)
+        assert not r.attainable
+        text = r.summary()
+        assert ("a plain winner does better than that" in text) == reached
+        assert ("a plain winner falls short of" in text) != reached
+
+
+@pytest.mark.parametrize("n", [21, 4])
+def test_out_of_reach_on_an_odd_total_names_the_approximation_alone(n):
+    """21 items do not split into equal groups, so the chance of a plain
+    winner is not worked out. 4 items do, and it is."""
+    r = detectable_effect(n, baseline=0.5, paired=False)
+    assert not r.attainable
+    text = r.summary()
+    assert (
+        "On the normal approximation neither reaches 80% power with this "
+        "many items, so on that approximation no difference of any size "
+        "reaches it here."
+    ) in text
+    assert ("a plain winner falls short" in text) == (n == 4)
+    # Changed in 0.7.0. On an odd total a plain winner can still reach the
+    # power, as on 27 items at 90%, so nothing is said on a null result.
+    assert (NULL_SAYS_LITTLE in text) == (n == 4)
+
+
+@pytest.mark.parametrize("m, baseline, power, alpha", [
+    (21, 0.3, 0.8, 0.05), (18, 0.4, 0.9, 0.05), (18, 0.6, 0.9, 0.05),
+    (100, 0.96, 0.8, 0.05), (60, 0.1, 0.8, 0.05),
+])
+def test_the_way_out_of_reach_names_the_approximation(m, baseline, power,
+                                                      alpha):
+    """One way is in reach and the other is not. With 21 items in each group
+    a plain winner comes up 80.2% of the time at a 30-point drop from 30%,
+    and the summary said no drop reaches 80%."""
+    r = detectable_effect(2 * m, baseline=baseline, power=power, alpha=alpha,
+                          paired=False)
+    assert r.attainable
+    way = "rise" if math.isnan(r.rise) else "drop"
+    assert math.isnan(getattr(r, way))
+    end = (baseline, 1.0) if way == "rise" else (0.0, baseline)
+    chance = _plain_power_by_hand(m, *end, alpha)
+    text = r.summary()
+    assert (
+        f" On the normal approximation no {way} reaches {_rate(power)} power "
+        f"here, since "
+    ) in text
+    assert f" No {way} reaches" not in text
+    further = (
+        f" Summed over the tables these groups could produce, a plain winner "
+        f"still comes up {_rate(chance)} of the time at a {way} that large."
+    )
+    assert (further in text) == (chance >= power)
+    assert (m in (21, 18)) == (chance >= power)
+    assert _THE_APPROXIMATION in text
+
+
+def test_no_room_for_a_change_is_not_the_approximations_limit():
+    """A drop from 0% cannot happen, whatever the test."""
+    text = detectable_effect(100, baseline=0.0, paired=False).summary()
+    assert (
+        " No drop reaches 80% power here, since a 0% baseline leaves no room "
+        "for a drop."
+    ) in text
+
+
+def test_every_independent_summary_names_the_approximation():
+    for r in (detectable_effect(116, paired=False),
+              detectable_effect(101, paired=False),
+              detectable_effect(2_000_000, paired=False),
+              min_sample_size(0.25, paired=False),
+              min_sample_size(0.01, paired=False)):
+        assert _THE_APPROXIMATION in r.summary()
+    assert "z test" not in detectable_effect(116).summary()
+
+
+@pytest.mark.parametrize("changes", [
+    {"n": 0}, {"alpha": 0.0}, {"alpha": math.nan}, {"baseline": math.nan},
+    {"baseline": 1.5}, {"power": math.nan}, {"n": 21},
+])
+def test_an_out_of_reach_result_built_by_hand_still_prints(changes):
+    """The sum needs equal groups, a level and two rates it can use. A
+    result built by hand without them prints the approximation's verdict."""
+    r = detectable_effect(20, paired=False)
+    text = dataclasses.replace(r, **changes).summary()
+    assert "a plain winner falls short" not in text
+    assert "a plain winner does better" not in text
+
+
+# audit. The scores below put a margin beside the design that is not
+# settled and that the effect fits inside, so the finding reads the design.
+
+_SHORT_ON_THE_FORMULA = (
+    "On the normal approximation the score interval falls short of {power} "
+    "power at the effect at issue. Summed over the tables this eval could "
+    "produce, a plain winner at the effect comes up {chance} of the time, so "
+    "this eval reaches {power}. "
+)
+
+
+@pytest.mark.parametrize("m, new, old, effect, power, alpha", [
+    (25, 4, 0, 0.35, 0.8, 0.01), (16, 9, 8, 0.5, 0.95, 0.05),
+])
+def test_audit_calls_an_eval_large_enough_where_a_plain_winner_reaches_it(
+        m, new, old, effect, power, alpha):
+    """With 25 items in each group, a 1% level and an effect of 35 points
+    from 0%, a plain winner comes up 82.7% of the time. The approximation
+    falls short of 80%, and the finding was critical."""
+    baseline = old / m
+    by_hand = _plain_power_by_hand(m, baseline, baseline + effect, alpha)
+    assert _power_independent(m, baseline, effect, alpha) < power <= by_hand
+    f = _power_finding(
+        {"new": _zero_one_scores(new, m), "old": _zero_one_scores(old, m)},
+        effect_of_interest=effect, paired=False, power=power, alpha=alpha,
+        confidence=1 - alpha, seed=0,
+    )
+    assert (f.severity, f.title) == ("info", _LARGE_ENOUGH)
+    said = _SHORT_ON_THE_FORMULA.format(power=_rate(power),
+                                        chance=_rate(by_hand))
+    size = (
+        "The size the summary quotes for the effect is that approximation's, "
+        "and the items this eval ran were enough. "
+    )
+    quoted = f"you would have needed roughly {f.result.n_for_reference:,} "
+    assert (quoted in f.detail) == f.result.attainable
+    assert said + (size if f.result.attainable else "") in f.detail
+    assert (size in f.detail) == f.result.attainable
+    assert NULL_SAYS_LITTLE not in f.detail
+
+
+@pytest.mark.parametrize("alpha, power", [
+    (0.05, 0.8), (0.05, 0.9), (0.05, 0.4), (0.01, 0.8), (0.1, 0.5),
+])
+def test_audit_reads_an_independent_effect_on_the_plain_winner_everywhere(
+        alpha, power):
+    """Large enough exactly where a plain winner comes up as often as was
+    asked for, on either side of the approximation's own verdict. Each
+    critical finding gives the chance, and it reads below the target."""
+    seen = {}
+    for m in (4, 7, 12, 16, 21, 25, 30):
+        for old in sorted({0, 1, m // 3, m // 2, m}):
+            for effect in (0.1, 0.25, 0.3, 0.35, 0.45, 0.6, 0.8):
+                baseline = old / m
+                if baseline + effect <= 1:
+                    ends = (baseline, baseline + effect)
+                elif baseline - effect >= 0:
+                    ends = (baseline - effect, baseline)
+                else:
+                    continue
+                chance = _plain_power_by_hand(m, *ends, alpha)
+                if abs(chance - power) < 1e-9:
+                    continue
+                f = _power_finding(
+                    {"only": _zero_one_scores(old, m)},
+                    effect_of_interest=effect, paired=False, power=power,
+                    alpha=alpha, seed=0,
+                )
+                case = (m, old, effect, chance)
+                step = effect if ends[0] == baseline else -effect
+                formula = _pooled_at(m, baseline, step,
+                                     stats.norm.ppf(1 - alpha / 2))
+                key = (bool(formula >= power), chance >= power)
+                seen[key] = seen.get(key, 0) + 1
+                if chance >= power:
+                    assert (f.severity, f.title) == ("info", _LARGE_ENOUGH), \
+                        case
+                    assert ("falls short of" in f.detail) == (
+                        "so this eval reaches" in f.detail), case
+                else:
+                    assert f.severity == "critical", case
+                    assert f.title == (
+                        f"This eval had under {_rate(power)} power for the "
+                        f"effect at issue"), case
+                    shown = re.search(
+                        r"a plain winner at the effect comes up ([\d.]+)% of "
+                        r"the time", f.detail)
+                    assert shown, case
+                    assert float(shown.group(1)) == pytest.approx(
+                        100 * chance, abs=0.051), case
+                    assert float(shown.group(1)) < 100 * power, case
+    assert seen[(True, True)] > 5 and seen[(False, False)] > 20
+    assert seen.get((True, False), 0) + seen.get((False, True), 0) > 0
+
+
+def test_audit_says_whose_shortfall_it_is_past_the_size_the_sum_runs_to():
+    """10,001 items in each group against a baseline of 0%. The effect is 10
+    items in 10,001, and a winner is plain from 6 passes against none, which
+    comes up 93.3% of the time. The approximation gives 88.6%, so at 90%
+    power the shortfall is the approximation's own."""
+    from evalaudit.power import _PLAIN_GROUPS
+
+    m = _PLAIN_GROUPS + 1
+    effect = 10 / m
+    assert not _plain_by_hand(5, 0, m, 0.05) and _plain_by_hand(6, 0, m, 0.05)
+    assert stats.binom.sf(5, m, effect) > 0.93
+    assert 0.88 < _power_independent(m, 0.0, effect, 0.05) < 0.9
+    f = _power_finding(
+        {"new": _zero_one_scores(5, m), "old": _zero_one_scores(0, m)},
+        effect_of_interest=effect, paired=False, power=0.9, seed=0,
+    )
+    assert f.severity == "critical"
+    assert f.title == (
+        "On the normal approximation this eval had under 90% power for the "
+        "effect at issue"
+    )
+    assert (
+        " The verdict that this eval had under 90% power is the normal "
+        "approximation's, and at this size this check does not work out the "
+        "chance of a plain winner."
+    ) in f.detail
+    assert "a plain winner at the effect comes up" not in f.detail
+
+
+def test_the_fall_below_a_half_is_the_approximations():
+    """Below a power of a half the approximation can rise past the target
+    and fall back under it. The chance of a plain winner only grows with the
+    difference. With 3 items in each group it is zero at every one, since 3
+    passes against none have a Fisher p-value of 1/10."""
+    z = stats.norm.ppf(1 - 0.01 / 2)
+    assert float(_pooled_at(3, 0.0, 0.99, z)) < 0.2
+    assert _plain_power_by_hand(3, 0.0, 1.0, 0.01) == 0.0
+    f = _power_finding({"only": [0] * 3}, effect_of_interest=0.99,
+                       paired=False, power=0.2, alpha=0.01, seed=0)
+    assert f.severity == "critical"
+    assert (
+        " On this eval it falls back under 20% before the effect at issue. "
+        "That fall is the normal approximation's. A plain winner never comes "
+        "up less often at a larger difference."
+    ) in f.detail
+
+
+def _against_none_by_hand(m, effect):
+    """The chance of a plain winner over a group that passes none of m, at a
+    5% level, as an exact fraction. It takes 6 passes, whose Fisher p-value
+    is under 1/20, while 5 passes are over it."""
+    assert not _plain_by_hand(5, 0, m, 0.05) and _plain_by_hand(6, 0, m, 0.05)
+    e = Fraction(repr(effect))
+    return 1 - sum(
+        math.comb(m, h) * e ** h * (1 - e) ** (m - h) for h in range(6)
+    )
+
+
+def _just_over(m, effects):
+    """An effect whose float sum comes out over its exact chance, and that
+    sum. As a target it is a hair more than the eval has."""
+    from evalaudit.power import _plain_figure
+
+    for effect in effects:
+        figure = _plain_figure(2 * m, 0.0, effect, "rise", 0.05)
+        if _against_none_by_hand(m, effect) < Fraction(repr(figure)):
+            return effect, figure
+    raise AssertionError("no float sum over its exact chance")
+
+
+@pytest.mark.parametrize("m, exact_decides", [
+    (26, True), (100, True), (750, True), (751, False),
+])
+def test_a_near_tie_is_settled_exactly_up_to_750_items_a_group(m,
+                                                               exact_decides):
+    """At a target a hair over the exact chance the eval falls short, and
+    the float sum reads as reaching it. The exact sum settles that up to 750
+    items in each group. Above that the float sum decides, as the docstring
+    says, so the eval reads as large enough."""
+    from evalaudit.power import _EXACT_PLAIN_GROUPS, _plain_reaches
+
+    assert _EXACT_PLAIN_GROUPS == 750
+    effects = [round(k / (20 * m), 6) for k in range(80, 200)]
+    effect, target = _just_over(m, effects)
+    exact = _against_none_by_hand(m, effect)
+    assert 0 < Fraction(repr(target)) - exact < Fraction(1, 10 ** 13)
+    assert _plain_reaches(m, 0.0, effect, "rise", 0.05, target,
+                          target) is not exact_decides
+    f = _small_audit(m, 1, effect, target)
+    assert f.severity == ("critical" if exact_decides else "info")
+
+
+@pytest.mark.parametrize("n, baseline, power, alpha", [
+    (50, 0.0, 0.8, 0.01), (42, 0.3, 0.8, 0.05), (101, 0.5, 0.8, 0.05),
+    (40_000, 0.5, 0.9, 0.05),
+])
+def test_the_smallest_independent_difference_is_the_approximations(
+        n, baseline, power, alpha):
+    """The summary said a smaller difference has a chance below 80%. With 25
+    items in each group and a 1% level the smallest difference from 0% is
+    36.1 points, and at 35 points a plain winner comes up 82.7% of the
+    time. The bound holds on the approximation alone."""
+    r = detectable_effect(n, baseline=baseline, power=power, alpha=alpha,
+                          paired=False)
+    if n == 50:
+        assert r.difference > 0.36
+        assert _plain_power_by_hand(25, 0.0, 0.35, alpha) > 0.82
+    text = r.summary()
+    assert (
+        f" That figure is the normal approximation's. A smaller difference "
+        f"could still reach significance here, with a chance below "
+        f"{_rate(power)} on that approximation."
+    ) in text
+    assert f"with a chance below {_rate(power)}. " not in text
+
+
+@pytest.mark.parametrize("m, old, effect, power, quoted", [
+    (40, 20, 0.15, 0.8, True), (10, 5, 0.25, 0.8, False),
+    (10_001, 0, 10 / 10_001, 0.9, True),
+])
+def test_the_next_independent_run_needs_room_above_the_size(
+        m, old, effect, power, quoted):
+    """The size for the effect is the approximation's. An eval sized off it
+    gives a plain winner less often than was asked for, and this check would
+    find that eval short as well. 340 items are quoted for 15 points from a
+    half, and a plain winner comes up 77.8% of the time on them."""
+    f = _power_finding(
+        {"only": _zero_one_scores(old, m)}, effect_of_interest=effect,
+        paired=False, power=power, seed=0,
+    )
+    assert f.severity == "critical"
+    size = f.result.n_for_reference
+    if m == 40:
+        assert size == 340
+        chance = _plain_power_by_hand(170, 0.5, 0.65, 0.05)
+        assert chance == pytest.approx(0.778, abs=5e-4)
+        again = _power_finding(
+            {"only": _zero_one_scores(85, 170)}, effect_of_interest=effect,
+            paired=False, power=power, seed=0,
+        )
+        assert again.severity == "critical"
+    assert f.result.attainable == quoted
+    which = "The size the summary quotes for the effect is" if quoted else (
+        f"would take roughly {size:,} items. That size is"
+    )
+    assert (
+        f" {which} the normal approximation's. A plain winner can need more "
+        f"items, so size the next run with room above it before grading "
+        f"anything."
+    ) in f.detail
+    assert "off that figure" not in f.detail
+
+
+@pytest.mark.parametrize("m, old, effect", [(100, 50, 0.25), (60, 0, 0.3)])
+def test_an_eval_both_reckonings_find_large_enough_has_no_shortfall(
+        m, old, effect):
+    """The sentence on the approximation falling short belongs only where it
+    does. Here it reaches 80% and so does a plain winner."""
+    p = old / m
+    assert _interval_power_by_hand(m, p, p + effect, 0.05) > 0.8
+    assert _plain_power_by_hand(m, p, p + effect, 0.05) > 0.8
+    f = _power_finding(
+        {"new": _zero_one_scores(old, m), "old": _zero_one_scores(old, m)},
+        effect_of_interest=effect, paired=False, seed=0,
+    )
+    assert f.result.rise <= effect
+    assert (f.severity, f.title) == ("info", _LARGE_ENOUGH)
+    assert "falls short of" not in f.detail
+    assert "were enough" not in f.detail
+
+
+def _shipped_mcnemar_by_hand(n, rate, effect, alpha):
+    """The chance that McNemar's test rejects for the system ahead, exact
+    below 25 changed items and the corrected chi-square from there, summed
+    over every table n pairs could produce."""
+    total = 0.0
+    for changed in range(1, n + 1):
+        wins = np.arange(changed + 1)
+        if changed < 25:
+            p = np.minimum(1.0, 2.0 * stats.binom.cdf(
+                np.minimum(wins, changed - wins), changed, 0.5))
+        else:
+            gap = np.maximum(np.abs(2 * wins - changed) - 1, 0)
+            p = stats.chi2.sf(gap ** 2 / changed, 1)
+        ahead = (p < alpha) & (2 * wins > changed)
+        chances = stats.binom.pmf(wins, changed, (1 + effect / rate) / 2)
+        total += stats.binom.pmf(changed, n, rate) * chances[ahead].sum()
+    return total
+
+
+@pytest.mark.parametrize("n, rate, power, chance", [
+    (39, 0.3, 0.9, 0.910), (51, 1.0, 0.8, 0.801), (9, 1.0, 0.8, 0.802),
+])
+def test_a_smaller_paired_difference_can_reach_the_power(
+        n, rate, power, chance):
+    """The summary said a smaller difference has a chance below 90%. On 39
+    pairs at a 30% rate the smallest difference is 26.97 points, and the
+    test evalaudit runs has 91.0% power a hair under it. So away from the
+    settings the study measured the bound is the approximation's."""
+    r = detectable_effect(n, discordance_rate=rate, power=power)
+    below = r.difference * (1 - 1e-6)
+    exact = _shipped_mcnemar_by_hand(n, rate, below, 0.05)
+    assert exact == pytest.approx(chance, abs=6e-4)
+    assert exact > power
+    text = r.summary()
+    assert (
+        f" A smaller difference could still reach significance here, with a "
+        f"chance below {_rate(power)} on the normal approximation. "
+    ) in text
+    assert "slightly worse" not in text
+
+
+@pytest.mark.parametrize("n, rate", [(12, 0.9), (100, 0.2), (400, 0.3)])
+def test_a_smaller_paired_difference_falls_short_where_it_was_measured(
+        n, rate):
+    """At 80% power and a 5% level the test falls short of the approximation
+    at every setting the study looked at, so the bound holds for the test."""
+    r = detectable_effect(n, discordance_rate=rate)
+    exact = _shipped_mcnemar_by_hand(n, rate, r.difference, 0.05)
+    assert exact < 0.8
+    text = r.summary()
+    assert "The true reach is slightly worse." in text
+    assert (
+        " A smaller difference could still reach significance here, with a "
+        "chance below 80%. "
+    ) in text
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. Advice and figures that ran past what the shipped rules give. The
+# next paired run was sized off a figure this check then calls too small. An
+# odd total or a very large one was said to give a plain winner less power
+# than the figures. The approximation was not named beside the other way.
+# --------------------------------------------------------------------------
+
+def _split_pairs(n, wins, losses):
+    """0/1 scores on n shared items, one system alone right on ``wins`` and
+    the other alone right on ``losses``. The rest agree, half of them 1."""
+    both = (n - wins - losses) // 2
+    none = n - wins - losses - both
+    return {
+        "new": [1] * wins + [0] * losses + [1] * both + [0] * none,
+        "old": [0] * wins + [1] * losses + [1] * both + [0] * none,
+    }
+
+
+_ROOM_FOR_PAIRS = (
+    " comes from the normal approximation. The test evalaudit runs can need "
+    "more pairs, so size the next run with room above it before grading "
+    "anything."
+)
+
+
+def test_the_next_paired_run_needs_room_above_the_size():
+    """200 pairs with 60 discordant and an effect of 5 points. The summary
+    quotes 940 pairs. The test evalaudit runs has 78.4% power on them, so an
+    eval of that size gets the critical finding as well, and the advice must
+    not be to size the next run off that figure."""
+    f = _power_finding(_split_pairs(200, 31, 29), effect_of_interest=0.05,
+                       paired=True, seed=0)
+    assert f.severity == "critical"
+    assert math.ceil(_connor_size(0.05, 0.3)) == 940
+    assert f.result.n_for_reference == 940
+    assert "you would have needed roughly 940 comparisons" in f.detail
+    assert f.detail.endswith(
+        " The size the summary quotes for the effect" + _ROOM_FOR_PAIRS
+    )
+    assert "off that figure" not in f.detail
+
+    power = _shipped_mcnemar_by_hand(940, 0.3, 0.05, 0.05)
+    assert power == pytest.approx(0.78414, abs=5e-6)
+    again = _power_finding(_split_pairs(940, 153, 129),
+                           effect_of_interest=0.05, paired=True, seed=0)
+    assert again.severity == "critical"
+    assert "the test evalaudit runs has 78.4% power there" in again.detail
+    assert "Size the next run with room above that figure" in again.detail
+
+
+def test_a_paired_size_given_by_the_finding_itself_asks_for_room_too():
+    """10 pairs at a supplied rate of 30% have nothing in reach, so the
+    summary quotes no size and the finding gives it."""
+    f = _power_finding({"only": [1, 0] * 5}, effect_of_interest=0.2,
+                       paired=True, discordance_rate=0.3)
+    size = math.ceil(_connor_size(0.2, 0.3))
+    assert (f.severity, f.result.attainable) == ("critical", False)
+    assert f.result.n_for_reference == size
+    assert _shipped_mcnemar_by_hand(size, 0.3, 0.2, 0.05) < 0.8
+    assert f.detail.endswith(
+        f" Finding an effect of 20 points at 80% power would take roughly "
+        f"{size} paired comparisons. That size" + _ROOM_FOR_PAIRS
+    )
+
+
+def test_advice_that_names_min_sample_size_asks_for_room_as_well():
+    """The effect is above the rate, so no figure is quoted and the advice
+    names min_sample_size. Its size at a rate of 40% for 20 points leaves
+    the shipped test short too."""
+    size = min_sample_size(0.2, discordance_rate=0.4).n
+    assert _shipped_mcnemar_by_hand(size, 0.4, 0.2, 0.05) < 0.8
+    measured = _power_finding(_split_pairs(20, 2, 1), effect_of_interest=0.2,
+                              paired=True, seed=0)
+    assert measured.severity == "critical"
+    assert measured.result.discordance_rate == 0.15
+    assert measured.detail.endswith(
+        " Size the next run with room above the size min_sample_size gives "
+        "at the rate you expect before grading anything."
+    )
+
+
+@pytest.mark.parametrize("mde, rate, power, chance", [
+    (0.05, 0.3, 0.8, 0.784), (0.2, 0.4, 0.8, 0.761), (0.197, 0.2, 0.9, 0.937),
+])
+def test_a_paired_size_says_the_shipped_test_can_miss_the_power(
+        mde, rate, power, chance):
+    """The size is Connor's. The test evalaudit runs has 78.4% power on the
+    940 pairs quoted for 5 points at 80%, and 93.7% on the 50 quoted for
+    19.7 points at 90%. The summary gave the size with nothing on that."""
+    r = min_sample_size(mde, discordance_rate=rate, power=power)
+    assert r.n >= 12
+    exact = _shipped_mcnemar_by_hand(r.n, rate, mde, 0.05)
+    assert exact == pytest.approx(chance, abs=6e-4)
+    text = r.summary()
+    assert (
+        f" This size comes from the normal approximation. The test evalaudit "
+        f"runs can have more or less than {_rate(power)} power with this many "
+        f"pairs, so leave room above that size. "
+    ) in text
+    assert "With this few pairs" not in text
+    small = min_sample_size(0.9, discordance_rate=0.9).summary()
+    assert "leave room above" not in small and "With this few pairs" in small
+
+
+def test_the_size_of_an_independent_eval_keeps_its_own_words():
+    assert "leave room above" not in min_sample_size(
+        0.05, paired=False).summary()
+
+
+def _uneven_plain_power(n1, n2, rate1, rate2, confidence):
+    """The chance that compare_independent names the first group the winner,
+    read from its own summary on every table of the two sizes."""
+    from evalaudit import compare_independent
+
+    total = 0.0
+    for h in range(n1 + 1):
+        for k in range(n2 + 1):
+            if h * n2 <= k * n1:
+                continue
+            text = compare_independent(
+                _zero_one_scores(h, n1), _zero_one_scores(k, n2),
+                confidence=confidence,
+            ).summary()
+            if text.endswith("System A is higher by this measure."):
+                total += (stats.binom.pmf(h, n1, rate1)
+                          * stats.binom.pmf(k, n2, rate2))
+    return total
+
+
+def test_an_odd_total_out_of_reach_makes_no_claim_on_a_plain_winner():
+    """27 items at 90% power. The approximation puts every difference out of
+    reach, and a plain winner comes up at least 91.0% of the time at 50
+    points, whichever group leads. The summary said a plain winner has less
+    power than the figures, and that a null result says little."""
+    for sizes, chance in (((13, 14), 0.910), ((14, 13), 0.954)):
+        assert _uneven_plain_power(*sizes, 1.0, 0.5, 0.95) == pytest.approx(
+            chance, abs=6e-4)
+    r = detectable_effect(27, power=0.9, paired=False)
+    assert not r.attainable
+    text = r.summary()
+    assert (
+        "On the normal approximation neither reaches 90% power with this "
+        "many items, so on that approximation no difference of any size "
+        "reaches it here. The power is for the pooled two-proportion z test"
+    ) in text
+    assert NULL_SAYS_LITTLE not in text
+    assert "less power" not in text
+    assert text.endswith(_ODD_TOTAL)
+
+
+@pytest.mark.parametrize("n, baseline, power, alpha", [
+    (101, 0.5, 0.8, 0.05), (27, 0.5, 0.5, 0.05), (33, 0.0, 0.9, 0.05),
+])
+def test_an_odd_total_in_reach_makes_no_claim_on_a_plain_winner(
+        n, baseline, power, alpha):
+    r = detectable_effect(n, baseline=baseline, power=power, alpha=alpha,
+                          paired=False)
+    assert r.attainable and r.plain_winner_power is None
+    text = r.summary()
+    assert text.endswith(_ODD_TOTAL)
+    assert "less power" not in text
+
+
+def test_a_plain_winner_can_beat_the_figure_on_an_odd_total_in_reach():
+    """One such setting, so the sentence that it has less power is false."""
+    r = detectable_effect(33, baseline=0.0, power=0.9, paired=False)
+    assert r.direction == "rise"
+    for sizes in ((16, 17), (17, 16)):
+        assert _uneven_plain_power(*sizes, r.difference, 0.0, 0.95) > 0.9
+
+
+def test_a_very_large_total_makes_no_claim_on_a_plain_winner():
+    """10,001 items in each group against a baseline of 0%, at 90% power.
+    A winner is plain from 6 passes against none. That comes up 95.0% of
+    the time at the smallest difference, and the summary said it had
+    somewhat less power than 90%."""
+    m = 10_001
+    assert not _plain_by_hand(5, 0, m, 0.05) and _plain_by_hand(6, 0, m, 0.05)
+    r = detectable_effect(2 * m, baseline=0.0, power=0.9, paired=False)
+    assert stats.binom.sf(5, m, r.difference) == pytest.approx(0.95, abs=1e-3)
+    size = min_sample_size(0.0005, baseline=0.0, power=0.9, paired=False)
+    assert size.n > 2 * m
+    assert stats.binom.sf(5, size.n // 2, 0.0005) > 0.9
+    for result in (r, size):
+        assert result.plain_winner_power is None
+        text = result.summary()
+        assert text.endswith(_LARGE_TOTAL)
+        assert "less power" not in text
+
+
+@pytest.mark.parametrize("n, alpha", [(15, 1e-4), (22, 1e-6)])
+def test_a_null_says_little_only_where_the_shipped_test_falls_short(n, alpha):
+    """At a rate of 1 every pair goes one way at 100 points, and the test
+    evalaudit runs then rejects every time. The approximation finds nothing
+    in reach on this many pairs. At a rate of 30% the test falls short at
+    every difference as well, and the sentence stays."""
+    assert _smallest_p(n) < alpha
+    sure = detectable_effect(n, alpha=alpha, discordance_rate=1.0)
+    assert math.isnan(sure.difference)
+    text = sure.summary()
+    assert _on_the_approximation(n, alpha) in text
+    assert NULL_SAYS_LITTLE not in text
+    # Every pair would have to be discordant and one way, or nearly.
+    assert _exact_mcnemar_power(n, 0.3, 0.3, alpha) < 0.8
+    short = detectable_effect(n, alpha=alpha, discordance_rate=0.3).summary()
+    assert _on_the_approximation(n, alpha) + " " + NULL_SAYS_LITTLE in short
+
+
+def test_a_drop_can_have_more_power_where_the_approximation_says_less():
+    """8 items in each group for 40 points from 60% at 50% power. Over the
+    tables the interval clears zero on 44.7% of samples at the drop and on
+    40.6% at the rise, and a plain winner comes up on 23.9% and 17.4%."""
+    assert min_sample_size(0.4, baseline=0.6, power=0.5, paired=False).n == 16
+    for by_hand, rise, drop in (
+        (_interval_power_by_hand, 0.406, 0.447),
+        (_plain_power_by_hand, 0.174, 0.239),
+    ):
+        assert by_hand(8, 0.6, 1.0, 0.05) == pytest.approx(rise, abs=6e-4)
+        assert by_hand(8, 0.2, 0.6, 0.05) == pytest.approx(drop, abs=6e-4)
+
+
+@pytest.mark.parametrize("mde, baseline, power, word, why", [
+    (0.4, 0.6, 0.5, "less", "nearer 50% vary more"),
+    (0.4, 0.4, 0.5, "more", "further from 50% vary less"),
+    (0.05, 0.7, 0.8, "less", "nearer 50% vary more"),
+    (0.05, 0.3, 0.8, "more", "further from 50% vary less"),
+])
+def test_the_other_way_is_compared_on_the_approximation(mde, baseline, power,
+                                                        word, why):
+    r = min_sample_size(mde, baseline=baseline, power=power, paired=False)
+    assert r.direction == "rise"
+    z = stats.norm.ppf(1 - 0.05 / 2)
+    drop, rise = (float(_pooled_at(r.n // 2, baseline, change, z))
+                  for change in (-mde, mde))
+    assert drop < rise if word == "less" else drop > rise
+    assert (
+        f" On the normal approximation a drop of the same size would have "
+        f"{word} power, since pass rates {why}."
+    ) in r.summary()
+
+
+@pytest.mark.parametrize("baseline", [0.499, 0.501])
+def test_the_other_way_is_left_out_where_the_approximation_reverses(baseline):
+    """Near a power equal to the level the approximation can rank the two
+    ways against the reason given. One item in each group, 49.9 points and a
+    1% level give 1.560% and 1.560%, apart in the third figure."""
+    r = min_sample_size(0.499, baseline=baseline, power=0.013, alpha=0.01,
+                        paired=False)
+    assert (r.n, r.direction) == (2, "rise")
+    z = stats.norm.ppf(1 - 0.01 / 2)
+    rise = float(_pooled_at(1, baseline, 0.499, z))
+    drop = float(_pooled_at(1, baseline, -0.499, z))
+    assert (drop > rise) == (baseline > 0.5)
+    assert "drop of the same size" not in r.summary()
+
+
+def _floats_around(exact):
+    """The largest float whose decimal is at or under a fraction, and the
+    next float up."""
+    under = float(exact)
+    while Fraction(repr(under)) > exact:
+        under = math.nextafter(under, 0)
+    while Fraction(repr(math.nextafter(under, 1))) <= exact:
+        under = math.nextafter(under, 1)
+    return under, math.nextafter(under, 1)
+
+
+def _sure_leader_by_hand(m, baseline, alpha):
+    """The chance of a plain winner over a group at the baseline as written,
+    when the leading group passes every item. An exact fraction."""
+    p = Fraction(repr(baseline))
+    return sum(
+        math.comb(m, k) * p ** k * (1 - p) ** (m - k)
+        for k in range(m) if _plain_by_hand(m, k, m, alpha)
+    )
+
+
+@pytest.mark.parametrize("m, baseline, alpha", [
+    (20, 0.8, 0.01), (40, 0.8, 0.4), (20, 0.9, 0.2), (10, 0.7, 0.1),
+    (30, 0.6, 0.05), (20, 0.35, 0.01),
+])
+def test_the_largest_rise_is_read_as_the_whole_of_what_is_left(m, baseline,
+                                                               alpha):
+    """1 - 0.8 is 0.19999999999999996 in floats, so the exact sum put the
+    leading group at a hair under 100%. A chance that ties the target then
+    read as short of it."""
+    from evalaudit.power import _plain_at_the_limit
+
+    exact = _sure_leader_by_hand(m, baseline, alpha)
+    for target, reached in zip(_floats_around(exact), (True, False)):
+        assert (Fraction(repr(target)) <= exact) == reached
+        chance, got = _plain_at_the_limit(2 * m, baseline, "rise", alpha,
+                                          target)
+        assert chance == pytest.approx(float(exact), abs=1e-13)
+        assert got == reached
+
+
+@pytest.mark.parametrize("new", [15, 16, 17])
+def test_audit_reads_a_tie_at_the_largest_rise_as_reached(new):
+    """20 items in each group, a baseline of 80%, 20 points and a 1% level.
+    The target is the largest float at or under the exact chance, and the
+    finding was critical. One float higher the eval falls short."""
+    exact = _sure_leader_by_hand(20, 0.8, 0.01)
+    assert float(exact) == pytest.approx(0.0866925, abs=1e-7)
+    for target, reached in zip(_floats_around(exact), (True, False)):
+        f = _power_finding(
+            {"new": _zero_one_scores(new, 20),
+             "old": _zero_one_scores(16, 20)},
+            effect_of_interest=0.2, paired=False, power=target, alpha=0.01,
+            confidence=0.99, seed=0,
+        )
+        assert (f.severity == "info") == reached
+        assert (f.title == _LARGE_ENOUGH) == reached
+
+
+def test_the_summary_gives_a_tie_at_the_largest_rise():
+    power = 0.9920578627251851
+    assert Fraction(repr(power)) <= _sure_leader_by_hand(40, 0.8, 0.4)
+    text = detectable_effect(80, baseline=0.8, power=power, alpha=0.4,
+                             paired=False).summary()
+    assert (
+        " a plain winner still comes up 99.2% of the time at a rise that "
+        "large."
+    ) in text
+
+
+def test_audit_makes_no_claim_on_a_plain_winner_it_did_not_work_out():
+    """10,001 items in each group, a baseline of 0% and the smallest
+    difference at 90% power. The eval is large enough on the approximation.
+    The finding said a plain winner has somewhat less power, and it comes up
+    95.0% of the time there."""
+    m = 10_001
+    effect = detectable_effect(2 * m, baseline=0.0, power=0.9,
+                               paired=False).difference
+    assert stats.binom.sf(5, m, effect) == pytest.approx(0.95, abs=1e-3)
+    f = _power_finding(
+        {"only": _zero_one_scores(0, m)}, effect_of_interest=effect,
+        paired=False, power=0.9, seed=0,
+    )
+    assert (f.severity, f.title) == ("info", _LARGE_ENOUGH)
+    assert "less power" not in f.detail
+    assert (
+        "The verdict that this eval was large enough is the normal "
+        "approximation's, and at this size this check does not work out the "
+        "chance of a plain winner."
+    ) in f.detail
+
+
+def test_the_caution_on_a_paired_size_changes_at_a_dozen_pairs():
+    """57 points at a 60% rate come out at 12 pairs, and 60 points at 11 or
+    fewer. Each size gets one caution."""
+    dozen = min_sample_size(0.57, discordance_rate=0.6)
+    fewer = min_sample_size(0.6, discordance_rate=0.6)
+    assert dozen.n == math.ceil(_connor_size(0.57, 0.6)) == 12
+    assert fewer.n < 12
+    assert "leave room above that size" in dozen.summary()
+    assert "With this few pairs" not in dozen.summary()
+    assert "leave room above that size" not in fewer.summary()
+    assert "With this few pairs" in fewer.summary()
+
+
+@pytest.mark.parametrize("n, worked_out", [
+    (12_000, True), (20_000, True), (20_002, False),
+])
+def test_the_chance_of_a_plain_winner_is_given_up_to_10_000_a_group(
+        n, worked_out):
+    r = detectable_effect(n, baseline=0.0, power=0.9, paired=False)
+    assert (r.plain_winner_power is not None) == worked_out
+    text = r.summary()
+    assert text.endswith(_LARGE_TOTAL) != worked_out
+    # A winner over a group that passes none is plain from 6 passes.
+    chance = stats.binom.sf(5, n // 2, r.difference)
+    assert text.endswith(
+        f" at the smallest difference above comes up {_rate(chance)} of the "
+        f"time."
+    ) == worked_out

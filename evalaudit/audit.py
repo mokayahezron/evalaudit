@@ -64,7 +64,6 @@ from ._types import (
     _MARGIN_UNTESTABLE,
     _SEVERITIES,
     _SUPPORTS_CLAIMED_WINNER,
-    _THIN_SLICE_TITLE,
     AuditConfig,
     AuditReport,
     Finding,
@@ -76,13 +75,17 @@ from ._types import (
     _complement,
     _independent_way,
     _level,
+    _line_as_given,
     _min_tail_resamples,
+    _no_change,
     _p_value,
+    _parting_exact_test,
     _parts_about_zero,
     _pct,
     _plural,
     _points as _point_figure,
     _rate,
+    _thin_slice_title,
 )
 from ._types import _as_labels, _check_same_order
 from ._types import _RATE_CONTEXT, _trimmed
@@ -95,7 +98,7 @@ from .judge import _long_frame, _present
 from .power import detectable_effect, min_sample_size
 from .power import _reaches, _smallest_that_way, _too_few_pairs
 from .power import _exact_shipped_power, _shipped_power, _shipped_reaches
-from .power import _plain_figure
+from .power import _exact_plain_winner_power, _plain_figure, _plain_reaches
 from .scores import _check_finite, _is_binary, _scores_copy, score_ci
 from .scores import _ROUNDING_ULPS
 
@@ -164,7 +167,8 @@ _PAIRING_INFERRED = (
 
 # The interval and the test each method reports, named for the borderline
 # finding, which is given when the two disagree about zero. Keyed on
-# (paired, method).
+# (paired, method). When the two agree and the exact test on the same 0/1
+# scores is the one that disagrees, the finding names that test instead.
 _PROCEDURES = {
     (True, "mcnemar"): ("Tango's score interval", "McNemar's test"),
     (True, "bootstrap"): (
@@ -173,9 +177,10 @@ _PROCEDURES = {
     ),
     (True, "wilcoxon"): ("the Hodges-Lehmann interval", "the signed-rank test"),
     # The score interval is the pooled z test inverted, so the two never
-    # part. A score margin is borderline when Fisher's exact test, the check
-    # compare_independent runs on a winner, does not back it.
-    (False, "score"): ("the score interval", "Fisher's exact test"),
+    # part on scores compare_independent reads.
+    (False, "score"): (
+        "the score interval", "the pooled two-proportion z test"
+    ),
     (False, "bootstrap"): (
         "the percentile bootstrap interval",
         "the bootstrap p-value read from the same resamples",
@@ -229,8 +234,8 @@ def audit(
         its reason in ``not_run`` names the key given and the key missing.
         That covers ``slices`` given without ``human`` and ``judge``, and
         ``human_preferences`` given without ``preferences`` and
-        ``lengths``. ``slices`` or ``human_preferences`` set to None counts
-        as not given.
+        ``lengths``. Any of these keys set to None reads as not given, the
+        same as leaving it out.
     config
         An :class:`evalaudit.AuditConfig` or a mapping of its fields. The
         ones worth setting are ``claim``, ``claimed_winner``,
@@ -386,6 +391,19 @@ def audit(
     true rate of at least 30%, so 30% is the lowest rate it allows, and on
     24 items the test has 77.1% at exactly 30%.
 
+    On an independent design the finding reads the chance that
+    compare_independent names a plain winner at the effect, summed over the
+    tables the eval could produce and settled near the target the same way,
+    up to 750 items in each group. The eval is large enough exactly where
+    that chance reaches the power. The normal approximation the sizes come
+    from can be off either way. With 58 items in each group and 25 points
+    from 50% it reaches 80%, and a plain winner comes up 74.3% of the time,
+    so the finding is critical. With 25 in each group, a 1% level and 35
+    points from 0% it falls short of 80%, and a plain winner comes up 82.7%
+    of the time, so the eval is large enough. Above 10,000 items in each
+    group the chance is not worked out. The approximation decides there, and
+    the finding says so.
+
     An effect within float64 rounding of the rate, such as 0.1 + 0.2 beside
     0.3, is read as equal to it. So is an independent effect within
     rounding of the largest rise or drop the baseline leaves room for. Where
@@ -398,7 +416,9 @@ def audit(
 
     With a stated effect, a finding on an eval short of power quotes the
     number of items that effect needs, from min_sample_size on the same
-    design, discordance rate, alpha and power. An effect larger than a
+    design, discordance rate, alpha and power. That size is the normal
+    approximation's, and this check can find an eval of that size short, so
+    the finding asks for room above it. An effect larger than a
     supplied or assumed discordance rate cannot occur and is reported as out
     of reach. A rate measured from the scores is an estimate, so an effect
     above it is not out of reach. The finding says the true rate may be
@@ -525,9 +545,9 @@ def audit(
     so it is critical whenever it is counted. The finding names those
     slices lowest figure first, up to three, and counts the rest. Its title
     says how many fell short. The module summary describes the slice
-    ``worst_slice`` names. The lead gives the figure of each other slice it
-    names, with its interval or the reason it has none. When the slice
-    ``worst_slice`` names clears the line, the
+    ``worst_slice`` names. The lead gives the interval of that slice, and
+    the figure and interval of each other slice it names, or the reason it
+    has none. When the slice ``worst_slice`` names clears the line, the
     lead gives the start of its interval. The critical finding says where
     the whole eval sits against the line, as the finding without slices
     would read it. When the whole eval does not clear the line either, the
@@ -538,10 +558,19 @@ def audit(
     then the pass the whole eval gives, and its detail gives the lowest
     start among those intervals. That pass is read on the lowest of the
     lower ends, the whole eval's and each counted slice's, for its title
-    and for the report summary. A slice of fewer than 30 items below the
-    overall interval gives the provisional warning only when no larger
-    slice is counted. Beside counted slices that all clear the line, it
-    leaves the pass as it is.
+    and for the report summary.
+
+    A slice of fewer than 30 items wholly below the overall interval is
+    never critical on its own. It turns the pass into a warning that calls
+    it provisional, whether or not a larger slice is counted. Every other
+    judge finding on such data names it too, and asks for more labels from
+    it in the same words. Up to three are named, lowest figure first, and
+    the rest are counted. A slice whose figure sits below the overall
+    interval and that has no interval of its own is named too, whatever the
+    other slices do. Nothing places it, so it changes no title or severity.
+    The action asks for more labels from it, and a pass beside one does not
+    say there is nothing to do. The slices the module summary only counts
+    are named in the lead as well, up to three of each kind.
 
     The position check reads an exact two-sided test of a half. When too
     few judgements picked a side for any outcome to reject at the report's
@@ -627,7 +656,7 @@ def audit(
     judge_data = _judge_data(judge, cfg)
     _check_comparisons(comparisons)
 
-    if not systems and comparisons is None and ratings is None and not judge_data:
+    if not systems and comparisons is None and ratings is None and not judge:
         raise ValueError(
             "audit needs at least one of scores, comparisons, ratings or judge"
         )
@@ -1069,17 +1098,18 @@ def _judge_data(judge, cfg: AuditConfig) -> dict:
     # An iterator or generator is read here, once, into a list. The label
     # check below and the module would otherwise each read it, and the
     # second read would find it empty. A Series or array stays as it is, so
-    # its index is still there for the checks that read one.
+    # its index is still there for the checks that read one. A key set to
+    # None is left out, so it reads as not given in every check below.
     data = {
         key: list(value) if isinstance(value, Iterator) else value
-        for key, value in judge.items()
+        for key, value in judge.items() if value is not None
     }
     # A frame, a mapping, a set or a single value is refused first, with
     # the message the modules give, at every level. Iterated as it is, a
     # frame gives its column names and a dict its keys, and the label check
     # below would report those as word labels.
     for key in ("human", "judge", "slices", "preferences", "human_preferences"):
-        if data.get(key) is not None:
+        if key in data:
             _as_labels(data[key], key)
     # Each pair below is read item by item, by position. The judge modules
     # run the same check, and running it here refuses misaligned inputs
@@ -1532,13 +1562,15 @@ def _borderline_finding(comparison, names, cfg: AuditConfig) -> Finding:
     The comparison summary carried in the detail ends by giving the test's
     result beside the interval and calling the direction borderline. The
     lead names the two procedures and points to that ending instead of
-    saying the same thing first.
+    saying the same thing first. The test it names is the one the ending
+    gives, which is the exact test when that is the one that disagreed.
     """
     first, second = names
     interval, test = _PROCEDURES.get(
         (comparison.paired, comparison.method),
         (f"the {comparison.method} interval", f"the {comparison.method} test"),
     )
+    test = _parting_exact_test(comparison) or test
     lead = (
         f"This is the margin between {first} and {second}. Its interval is "
         f"{interval} and its test is {test}, two procedures that can disagree "
@@ -1723,15 +1755,15 @@ def _power_finding(comparison, systems: dict, cfg: AuditConfig):
         )
 
     tested = _on_the_test(effect, result)
-    plain = None
-    if tested is None:
-        reached = _reached(effect, result)
-        if reached and not result.paired:
-            plain = _plain_on_the_effect(effect, result)
-            reached = plain is None or plain >= result.power
-    else:
+    on_the_formula = _reached(effect, result)
+    plain = None if result.paired else _plain_on_the_effect(effect, result)
+    if plain is not None:
+        reached = _meets_plainly(plain, effect, result)
+    elif tested is not None:
         reached = (_meets(tested, effect, result)
                    and not result.discordance_assumed)
+    else:
+        reached = on_the_formula
     if reached:
         return Finding(
             check="power",
@@ -1741,6 +1773,8 @@ def _power_finding(comparison, systems: dict, cfg: AuditConfig):
                 lead,
                 result,
                 _shipped_at_the_effect(effect, result)
+                + ("" if on_the_formula
+                   else _plain_past_the_formula(plain, result))
                 + _plain_not_worked_out(effect, result)
                 + _powered_reading(comparison, systems, effect) + tail,
             ),
@@ -1748,7 +1782,7 @@ def _power_finding(comparison, systems: dict, cfg: AuditConfig):
         )
     if comparison is not None and _rules_out(comparison, effect):
         return _ruled_out_power_finding(lead, result, tail)
-    if plain is not None:
+    if plain is not None and on_the_formula:
         return _short_of_a_plain_winner_finding(
             lead, result, effect, plain, comparison, systems, tail
         )
@@ -1758,7 +1792,7 @@ def _power_finding(comparison, systems: dict, cfg: AuditConfig):
         return _short_on_the_test_finding(
             lead, result, effect, tested, comparison, systems, tail
         )
-    bound = _shipped_bound(effect, result)
+    bound = _shipped_bound(effect, result) or _formula_alone(plain, result)
     return Finding(
         check="power",
         severity="critical",
@@ -1770,8 +1804,10 @@ def _power_finding(comparison, systems: dict, cfg: AuditConfig):
             lead,
             result,
             _null_reading(comparison, systems, effect)
+            + _plain_chance(plain, effect, result)
             + bound
             + _past_the_run(effect, result)
+            + _fall_of_the_formula(effect, result)
             + _next_run(effect, result)
             + tail,
         ),
@@ -1826,13 +1862,22 @@ def _next_run(effect: float, result) -> str:
 
     An effect of 1 gets no size either, since min_sample_size takes
     differences below 1, so the advice does not point at a figure.
+
+    A size is the normal approximation's, and this check would find an eval
+    sized off it short at most settings. 940 pairs are quoted for 5 points
+    at a 30% rate, and the shipped McNemar test has 78.4% power on them.
+    340 items are quoted for 15 points from a 50% baseline on an independent
+    design, and a plain winner comes up 77.8% of the time on them. So the
+    advice asks for room above the size, whether it is quoted or is
+    min_sample_size's at another rate.
     """
     if result.paired and effect > result.discordance_rate:
         return (
             " No size is quoted, since no number of items finds an effect "
             "this size at the measured rate. A real effect this size would "
-            "mean a true rate at least as large. Size the next run with "
-            "min_sample_size at the rate you expect before grading anything."
+            "mean a true rate at least as large. Size the next run with room "
+            "above the size min_sample_size gives at the rate you expect "
+            "before grading anything."
         )
     if result.n_for_reference is None:
         return (
@@ -1840,9 +1885,18 @@ def _next_run(effect: float, result) -> str:
             "below 1. Restate the effect below 1 and size the next run off "
             "it before grading anything."
         )
-    return (
-        _needed_sentence(effect, result)
-        + " Size the next run off that figure before grading anything."
+    needed = _needed_sentence(effect, result)
+    size = "That size" if needed else (
+        "The size the summary quotes for the effect"
+    )
+    why = (
+        "comes from the normal approximation. The test evalaudit runs can "
+        "need more pairs" if result.paired else
+        "is the normal approximation's. A plain winner can need more items"
+    )
+    return needed + (
+        f" {size} {why}, so size the next run with room above it before "
+        f"grading anything."
     )
 
 
@@ -1854,7 +1908,9 @@ def _reached(effect: float, result) -> bool:
     reached, :func:`_power_finding` also works out the shipped test's
     power at the effect, by :func:`_on_the_test`, and calls the eval large
     enough only when that reaches the power too and the rate was not
-    assumed.
+    assumed. An independent finding reads the chance of a plain winner at
+    the effect in place of this, by :func:`_plain_on_the_effect`, and falls
+    back on this only where that chance is not worked out.
 
     The power at the effect is set against the target, with the formula
     the power module sizes with. Being at or above the smallest difference
@@ -2168,31 +2224,135 @@ def _plain_on_the_effect(effect: float, result) -> Optional[float]:
     interval's own test. compare_independent names a plain winner only when
     Fisher's exact test rejects as well, which happens less often. With 58
     items per group against a 50% baseline the formula reaches 80% power at
-    25 points, and a plain winner comes up 74.3% of the time there. So
-    before the finding calls an independent eval large enough it works out
-    that chance at the effect, judged the way it is sized, by
-    :func:`evalaudit.power._plain_figure`. None above 10,000 items per
-    group, where :func:`_plain_not_worked_out` says so instead.
+    25 points, and a plain winner comes up 74.3% of the time there. The
+    formula can also fall short where a plain winner does not, as
+    :func:`_plain_past_the_formula` shows. So the finding works out that
+    chance at the effect, judged the way it is sized, by
+    :func:`evalaudit.power._plain_figure`, and it decides the verdict on an
+    independent eval whatever the formula says. None above 10,000 items per
+    group. The formula decides there, and :func:`_plain_not_worked_out` or
+    :func:`_formula_alone` says so.
     """
     way = _independent_way(result.baseline, effect)
     return _plain_figure(result.n, result.baseline, effect, way,
                          result.alpha)
 
 
+def _meets_plainly(plain: float, effect: float, result) -> bool:
+    """Whether the chance of a plain winner at the effect reaches the
+    target.
+
+    plain is :func:`_plain_on_the_effect` at the effect. As in
+    :func:`_meets`, one that close to the target is worked out in exact
+    arithmetic, a tie reaches the target, and a shortfall of any size does
+    not.
+    """
+    return _plain_reaches(
+        result.n // 2, result.baseline, effect,
+        _independent_way(result.baseline, effect), result.alpha,
+        result.power, plain,
+    )
+
+
 def _plain_not_worked_out(effect: float, result) -> str:
     """Whose verdict an independent eval too large to sum gets.
 
     Above 10,000 items per group the chance of a plain winner is not worked
-    out, so the verdict stays the interval's and says so. Empty for every
-    other finding that is reached.
+    out, so the verdict stays the approximation's and says so. The chance can
+    sit on either side of it. On 10,001 items in each group against a 0%
+    baseline, a plain winner comes up 95.0% of the time at the smallest
+    difference for 90% power. Empty for every other finding that is reached.
     """
     if result.paired or _plain_on_the_effect(effect, result) is not None:
         return ""
     return (
-        "The verdict that this eval was large enough is the score "
-        "interval's. A plain winner also needs Fisher's exact test, so it "
-        "has somewhat less power at the effect, and at this size this check "
-        "does not work out how much. "
+        "The verdict that this eval was large enough is the normal "
+        "approximation's, and at this size this check does not work out the "
+        "chance of a plain winner. "
+    )
+
+
+def _plain_past_the_formula(plain: float, result) -> str:
+    """Why an independent eval is large enough when the approximation says
+    it is not.
+
+    The normal approximation can fall short where the exact chance does not.
+    With 25 items in each group, a 1% level and an effect of 35 points from
+    0%, it puts the interval's power under 80%, and a plain winner comes up
+    82.7% of the time. The size the summary quotes for the effect is the
+    approximation's too, and it can be more than the eval ran, so this says
+    whose it is.
+    """
+    target = _rate(result.power)
+    text = (
+        f"On the normal approximation the score interval falls short of "
+        f"{target} power at the effect at issue. Summed over the tables this "
+        f"eval could produce, a plain winner at the effect comes up "
+        f"{_rate(plain)} of the time, so this eval reaches {target}. "
+    )
+    if result.attainable and result.n_for_reference is not None:
+        text += (
+            "The size the summary quotes for the effect is that "
+            "approximation's, and the items this eval ran were enough. "
+        )
+    return text
+
+
+def _plain_chance(plain: Optional[float], effect: float, result) -> str:
+    """The chance of a plain winner at an effect that falls short, printed
+    below the target. Empty where it was not worked out."""
+    if plain is None:
+        return ""
+    shown, target = _power_apart(
+        _plain_shown_short(plain, effect, result), result.power
+    )
+    return (
+        f" Summed over the tables this eval could produce, a plain winner at "
+        f"the effect comes up {shown} of the time, under the {target} asked "
+        f"for."
+    )
+
+
+def _plain_shown_short(plain: float, effect: float, result):
+    """The chance to print for an effect that falls short.
+
+    Where the float sum reads at or above the target, the exact chance
+    decided that it falls short, so the exact one is printed.
+    """
+    if plain < result.power:
+        return plain
+    return _exact_plain_winner_power(
+        result.n // 2, result.baseline, effect,
+        _independent_way(result.baseline, effect), result.alpha,
+    )
+
+
+def _formula_alone(plain: Optional[float], result) -> str:
+    """Whose shortfall it is on an independent eval too large to sum.
+
+    Above 10,000 items per group the chance of a plain winner is not worked
+    out, and the approximation can still fall short of it. On 10,001 items
+    in each group against a 0% baseline, at an effect of 10 items in 10,001,
+    it gives 88.6%, and a plain winner comes up 93.3% of the time. Empty for
+    a paired design and where the chance was worked out.
+    """
+    if result.paired or plain is not None:
+        return ""
+    return (
+        f" The verdict that this eval had under {_rate(result.power)} power "
+        f"is the normal approximation's, and at this size this check does "
+        f"not work out the chance of a plain winner."
+    )
+
+
+def _fall_of_the_formula(effect: float, result) -> str:
+    """After :func:`_past_the_run` on an independent design, whose fall it
+    is. The chance of a plain winner only grows with the difference."""
+    if result.paired or not _beyond_the_run(effect, result):
+        return ""
+    return (
+        " That fall is the normal approximation's. A plain winner never "
+        "comes up less often at a larger difference."
     )
 
 
@@ -2209,8 +2369,14 @@ def _short_of_a_plain_winner_finding(lead: str, result, effect: float,
     under that power for a plain winner, and the finding is critical. The
     summary's size for the effect is the interval's too, so the advice asks
     for room above it.
+
+    Where the float sum reads at or above the target, the exact chance
+    decided that it falls short. The finding then prints the exact chance,
+    so the figure reads below the target as the verdict says.
     """
-    shown, target = _power_apart(plain, result.power)
+    shown, target = _power_apart(
+        _plain_shown_short(plain, effect, result), result.power
+    )
     action = (
         _null_reading(comparison, systems, effect)
         + f" On the normal approximation the score interval reaches {target} "
@@ -2312,7 +2478,8 @@ def _out_of_reach_action(effect: float, result) -> str:
             )
         return too_few + (
             "Restate the effect, or, if you expect a rate at least that "
-            "large, size a larger eval with min_sample_size at that rate."
+            "large, size a larger eval with room above the size "
+            "min_sample_size gives at that rate."
         )
     return (
         "Check the effect of interest against the discordance rate in the "
@@ -3071,7 +3238,7 @@ def _agreement_finding(ratings, cfg: AuditConfig):
     # line is the warning, wholly above is the pass, and an interval that
     # touches or crosses it, or none at all, has not shown which.
     threshold = cfg.agreement_threshold
-    note = _threshold_note(threshold)
+    note = _threshold_note(result, threshold)
     ends = _ends_on_the_line(result, threshold)
     if result.has_interval and result.ci_high < threshold:
         return Finding(
@@ -3171,17 +3338,19 @@ def _rater_action(result) -> str:
     )
 
 
-def _threshold_note(
-    threshold: float, decides: str = "The title and severity here read it",
-) -> str:
+def _threshold_note(result, threshold: float, ending: str = "",
+                    reads: str = "") -> str:
     """Where a configured threshold sits against the conventional lines.
 
     Empty at the default. The module summary carried in the finding reads
     its interval against 0.667 and 0.800 whatever the config says. Only
     audit titles, severities and actions follow the configured line, so a
     finding held to another line has to say which line decided its title
-    and severity. ``decides`` opens that last sentence, for a finding
-    whose severity reads something other than the overall interval.
+    and severity. ``ending`` is that last sentence for a finding whose
+    title and severity rest on something other than the overall interval,
+    and ``reads`` is what the summary reads when that is not the interval.
+    Without an interval neither the summary nor the finding reads one, so
+    the note does not say that they do.
     """
     if threshold == _ALPHA_FLOOR:
         return ""
@@ -3198,10 +3367,22 @@ def _threshold_note(
         where = f"at the conventional line of {line}"
     else:
         where = f"above the conventional line of {line}"
+    if reads:
+        reads = f"reads {reads}"
+    elif result.has_interval:
+        reads = "reads the interval"
+    else:
+        reads = "has no interval to read"
+        ending = ending or (
+            "The title and severity here follow the line this report set."
+        )
+    ending = ending or (
+        "The title and severity here read it against the line this report set."
+    )
     return (
         f" This report sets the line at {_line(threshold)}, {where}. The "
-        f"summary that follows reads the interval against the conventional "
-        f"lines. {decides} against the line this report set."
+        f"summary that follows {reads} against the conventional lines. "
+        f"{ending}"
     )
 
 
@@ -3214,35 +3395,51 @@ _CONVENTIONAL_LINES = (_ALPHA_FLOOR, _ALPHA_RELIABLE)
 def _line(threshold: float) -> str:
     """A threshold as the report prints it.
 
-    Three places, the way the module summaries print alpha, except that a
-    threshold never prints on 0, 0.667, 0.800 or 1 unless it is on it. So
-    0.6668 prints as 0.6668 and 0.0004 as 0.0004.
+    With the digits it was given, at three places or more and up to six, so
+    0.7 prints as 0.700 and 0.7125 as 0.7125. See
+    :func:`evalaudit._types._line_as_given`.
     """
-    return _agree(threshold, _CONVENTIONAL_LINES)
+    return _line_as_given(threshold)
 
 
-def _ends_on_the_line(result, threshold: float) -> str:
+def _on_its_side(figure: str, value: float, threshold: float) -> bool:
+    """Whether a printed figure sits against the printed line the way the
+    value sits against the line."""
+    shown, line = Decimal(figure), Decimal(_line(threshold))
+    return (shown < line, shown > line) == (
+        value < threshold, value > threshold
+    )
+
+
+def _ends_on_the_line(result, threshold: float,
+                      interval: str = "the interval") -> str:
     """Name an interval end that the summary prints as the threshold.
 
     The module summary prints its bounds at three places against the
     conventional lines only, since it does not know the threshold set here.
     An end that sits within rounding of that threshold then prints as the
     threshold itself while lying on one side of it. This says which side,
-    with the end printed against the threshold. At 0.667 and 0.800 the
-    summary already prints against the line, so nothing is added there.
+    with the end printed against the threshold. An end nearer the threshold
+    than the digits the report prints it with gets the threshold beside it,
+    to the place where the two part. At 0.667 and 0.800 the summary already
+    prints against the line, so nothing is added there. ``interval`` is what
+    the sentence calls the overall interval.
     """
     if not result.has_interval:
         return ""
-    shown = _line(threshold)
+    shown = _agree(threshold, _CONVENTIONAL_LINES)
     text = ""
     for end, bound in (("lower", result.ci_low), ("upper", result.ci_high)):
         if bound == threshold or _agree(bound, _CONVENTIONAL_LINES) != shown:
             continue
         side = "below" if bound < threshold else "above"
+        figure = _agree(bound, (threshold,))
+        at = "" if _on_its_side(figure, bound, threshold) else (
+            f" at {_agree(threshold, (bound,))}"
+        )
         text += (
-            f" The {end} end of the interval is "
-            f"{_agree(bound, (threshold,))}, just {side} the line. The "
-            f"summary that follows prints it as {shown}."
+            f" The {end} end of {interval} is {figure}, just {side} the "
+            f"line{at}. The summary that follows prints it as {shown}."
         )
     return text
 
@@ -3276,15 +3473,19 @@ def _short_of_it(result, who: str) -> str:
     return f" That does not mean {who} short of it."
 
 
-def _pass_action(result, threshold: float, keep: str) -> str:
+def _pass_action(result, threshold: float, keep: str,
+                 more: str = "") -> str:
     """The action on a pass, which never says there is nothing to do when
     the summary beside it reads the interval as short of the convention.
 
     An interval with no width never reaches a pass, since it measures no
-    sampling error. So every pass here measured some.
+    sampling error. So every pass here measured some. ``more`` is what the
+    finding asks for all the same, and it takes the place of saying there is
+    nothing to do.
     """
     if threshold >= _ALPHA_FLOOR or result.ci_low > _ALPHA_FLOOR:
-        return f"Nothing to do here. {keep}"
+        return f"{more or 'Nothing to do here.'} {keep}"
+    keep = f"{more} {keep}" if more else keep
     return (
         f"This clears the {_line(threshold)} line this report set and "
         f"not the conventional {_line(_ALPHA_FLOOR)} floor the summary reads "
@@ -3402,9 +3603,12 @@ def _bound_pass_finding(check: str, result, cfg: AuditConfig,
     items = f"{n} {_plural('item', n)}"
     level = _level(cfg.confidence)
     share = _pct(1 - _complement(cfg.confidence) ** (1 / n))
-    shown = _line(bound)
+    threshold = (
+        cfg.agreement_threshold if check == "agreement"
+        else cfg.judge_threshold
+    )
+    shown = _agree(bound, (threshold, *_CONVENTIONAL_LINES))
     if check == "agreement":
-        threshold = cfg.agreement_threshold
         record = (
             f"No item among the {items} graded more than once shows any "
             f"disagreement"
@@ -3433,7 +3637,6 @@ def _bound_pass_finding(check: str, result, cfg: AuditConfig,
             "measurable."
         )
     else:
-        threshold = cfg.judge_threshold
         record = f"The judge gave the human label on every one of the {items}"
         which = "where the judge departs from the humans"
         reach = (
@@ -3451,7 +3654,14 @@ def _bound_pass_finding(check: str, result, cfg: AuditConfig,
             "Keep labelling a slice of items by hand each round, since a "
             "judge that drifts shows up nowhere else."
         )
-    note = _threshold_note(threshold)
+    note = _threshold_note(
+        result, threshold,
+        "The title and severity here read the exact bound against the line "
+        "this report set.",
+        # The summary places the estimate of a perfect record, since an
+        # interval of 1.000 to 1.000 measures no sampling error.
+        "the point estimate" if result.has_interval else "",
+    )
     if note:
         title = names[0]
     elif bound > _ALPHA_RELIABLE:
@@ -3484,7 +3694,8 @@ def _bound_pass_finding(check: str, result, cfg: AuditConfig,
 
 
 def _no_width_finding(check: str, result, n: int, k: int,
-                      lower: Optional[float] = None) -> Finding:
+                      lower: Optional[float] = None,
+                      slices: str = "") -> Finding:
     """An interval on alpha with no width is no pass on its own.
 
     Every resample of items that all agree gives alpha 1.000, so the
@@ -3497,7 +3708,8 @@ def _no_width_finding(check: str, result, n: int, k: int,
     level whose lower bound on alpha clears the line passes before it
     reaches here, so ``lower`` is that lower bound when it fell short, and
     None when it was not read. It is not read at the ordinal and interval
-    levels or when no interval was asked for.
+    levels or when no interval was asked for. ``slices`` is what the judge
+    finding adds on slices the module summary only counts.
     """
     subject = "Rater agreement" if check == "agreement" else (
         "Judge-human agreement"
@@ -3532,7 +3744,7 @@ def _no_width_finding(check: str, result, n: int, k: int,
         f"error. The exact {_level(result.confidence)} Clopper-Pearson upper "
         f"bound on the share of items with any disagreement is "
         f"{_pct(bound)}, so on items like these {who} could still disagree "
-        f"on up to that share."
+        f"on up to that share." + slices
     )
     if check == "agreement":
         action = (
@@ -3578,18 +3790,21 @@ def _fixed_below(result, estimate: float, threshold: float) -> bool:
 
 
 def _fixed_below_finding(check: str, result, threshold: float, n: int,
-                         agreeing: int) -> Finding:
+                         agreeing: int, slices: str = "") -> Finding:
     """Alpha below the line on every resample is below the line.
 
     The interval measures no sampling error, so this gives the exact
     Clopper-Pearson upper bound on the share of items that agree fully,
     out of ``n``. A judge that inverts every label then reads as far below
-    the line, and is never told it may not fall short of it.
+    the line, and is never told it may not fall short of it. ``slices`` is
+    what the judge finding adds on slices the module summary only counts.
     """
     bound = _disagreement_bound(agreeing, n, result.confidence)
     items = f"{n} {_plural('item', n)}"
     level = _level(result.confidence)
-    note = _threshold_note(threshold)
+    note = _threshold_note(
+        result, threshold, reads="" if result.has_interval else "alpha itself"
+    )
     if check == "agreement":
         opening = (
             f"The grades under this eval reproduce less well than the "
@@ -3627,7 +3842,7 @@ def _fixed_below_finding(check: str, result, threshold: float, n: int,
         f"value itself sits below it. {record}. The exact {level} "
         f"Clopper-Pearson upper bound on {share} is {_pct(bound)}, so on "
         f"items like these {who} on at most that share."
-        + note
+        + note + slices
     )
     return Finding(
         check=check,
@@ -3653,7 +3868,7 @@ def _judge_finding(judge_data: dict, cfg: AuditConfig):
     if "human" not in judge_data or "judge" not in judge_data:
         # Neither half is here. Slices cut this check and nothing else, so
         # slices given alone would otherwise go unused without a word.
-        if judge_data.get("slices") is not None:
+        if "slices" in judge_data:
             return (
                 "The judge mapping has slices and no human or judge labels. "
                 "Pass human and judge label sequences for the same items "
@@ -3687,8 +3902,12 @@ def _judge_finding(judge_data: dict, cfg: AuditConfig):
 
     # Every slice the rule counts is read against the line. One that does
     # not clear it is critical. Slices that all clear it trail the rest
-    # without falling short of the line, and the pass below says so.
+    # without falling short of the line, and the pass below says so. Every
+    # finding from here on asks for more labels from the thin slices below
+    # the overall interval and from the slices with no interval to place them
+    # with, whatever the larger slices do.
     counted = _counted_slices(result)
+    thin = _thin_slices(result)
     if _failing_slices(result, cfg.judge_threshold):
         return _slice_finding(result, cfg.judge_threshold)
 
@@ -3714,9 +3933,10 @@ def _judge_finding(judge_data: dict, cfg: AuditConfig):
 
     matched = int(round(result.accuracy * result.n_items))
     if _fixed_below(result, agreement, cfg.judge_threshold):
-        return _fixed_below_finding(
+        return _with_label_more(_fixed_below_finding(
             "judge", result, cfg.judge_threshold, result.n_items, matched,
-        )
+            _names_behind_a_count(result),
+        ), result, thin)
     # The same stand-in as for the raters, on the labels the module kept,
     # and at the nominal level only.
     bound = None
@@ -3729,13 +3949,14 @@ def _judge_finding(judge_data: dict, cfg: AuditConfig):
     ):
         return _bound_pass_finding("judge", result, cfg, bound)
     if _no_width(result):
-        return _no_width_finding(
+        return _with_label_more(_no_width_finding(
             "judge", result, result.n_items, result.n_items - matched, bound,
-        )
+            _names_behind_a_count(result),
+        ), result, thin)
 
     # The same rule as agreement. The interval decides.
     threshold = cfg.judge_threshold
-    note = _threshold_note(threshold)
+    note = _threshold_note(result, threshold)
     ends = _ends_on_the_line(result, threshold)
     if result.has_interval and result.ci_high < threshold:
         return Finding(
@@ -3745,10 +3966,11 @@ def _judge_finding(judge_data: dict, cfg: AuditConfig):
             detail=_detail(
                 f"The judge is standing in for the humans, and it tracks "
                 f"them less closely than the {_line(threshold)} this "
-                f"report is holding it to." + note + ends,
+                f"report is holding it to." + note + ends
+                + _names_behind_a_count(result),
                 result,
                 "Say which decision the judge is used for, and set "
-                "judge_threshold from it.",
+                "judge_threshold from it." + _label_more(result, thin),
             ),
             result=result,
         )
@@ -3768,21 +3990,22 @@ def _judge_finding(judge_data: dict, cfg: AuditConfig):
                     "the interval on its agreement with the humans",
                     "its agreement with the humans",
                 )
-                + note + ends,
+                + note + ends + _names_behind_a_count(result),
                 result,
                 "The eval has not shown that the judge tracks the humans at "
                 "the level this report holds it to."
                 + _short_of_it(result, "it falls")
                 + " Labelling more items by hand narrows the interval. Set "
-                "judge_threshold from the decision the judge is used for.",
+                "judge_threshold from the decision the judge is used for."
+                + _label_more(result, thin),
             ),
             result=result,
             answered=result.has_interval,
             lower_bound=bound,
         )
 
-    if result._provisional_slice is not None:
-        return _thin_slice_finding(result, threshold, note + ends)
+    if thin:
+        return _thin_slice_finding(result, threshold)
 
     # The pass reads the lowest of the lower ends of the overall interval
     # and of every counted slice, each of which clears the line here too.
@@ -3803,19 +4026,23 @@ def _judge_finding(judge_data: dict, cfg: AuditConfig):
         f"wholly above the {_line(threshold)} this report is holding it "
         f"to." + note + ends
     )
+    more = _label_more(result, thin).strip()
     if not counted:
         action = _pass_action(
             result, threshold,
             "Keep labelling a slice of items by hand each round, since a "
             "judge that drifts shows up nowhere else.",
+            more,
         )
     else:
-        lead, action = _trailing_slice(result, counted, threshold, lead, low)
+        lead, action = _trailing_slice(
+            result, counted, threshold, lead, low, more
+        )
     return Finding(
         check="judge",
         severity="info",
         title=title,
-        detail=_detail(lead, result, action),
+        detail=_detail(lead + _names_behind_a_count(result), result, action),
         result=result,
     )
 
@@ -3825,16 +4052,28 @@ def _judge_finding(judge_data: dict, cfg: AuditConfig):
 _SLICES_NAMED = 3
 
 
-def _counted_slices(result) -> list:
-    """The rows of ``by_slice`` that ``slice_is_distinguishable`` counts.
+def _slices_below(result, enough: bool) -> list:
+    """The rows of ``by_slice`` wholly below the overall interval, on 30
+    items or more when ``enough`` is True and on fewer when it is False.
 
-    Each sits wholly below the overall interval on 30 items or more. They
-    come as row positions, lowest figure first, and the first row wins a
-    tie, so the first is the slice ``worst_slice`` names.
+    They come as row positions, lowest figure first, and the first row wins
+    a tie.
     """
     rows = result._slice_rows()
-    at = np.flatnonzero(rows.below & rows.enough)
-    return [int(i) for i in at[np.argsort(rows.alpha[at], kind="stable")]]
+    return _lowest_first(rows, rows.below & (rows.enough == enough))
+
+
+def _counted_slices(result) -> list:
+    """The rows of ``by_slice`` that ``slice_is_distinguishable`` counts,
+    lowest figure first, so the first is the slice ``worst_slice`` names."""
+    return _slices_below(result, True)
+
+
+def _thin_slices(result) -> list:
+    """The slices of fewer than 30 items below the overall interval, lowest
+    figure first. Which larger slices sit below makes no difference to
+    them."""
+    return _slices_below(result, False)
 
 
 def _failing_slices(result, threshold: float) -> list:
@@ -3843,6 +4082,20 @@ def _failing_slices(result, threshold: float) -> list:
         at for at in _counted_slices(result)
         if not _slice_clears(result.by_slice.iloc[at], threshold)
     ]
+
+
+def _bare_slices(result) -> list:
+    """The slices with a figure below the overall interval and no interval to
+    place them with, lowest figure first."""
+    rows = result._slice_rows()
+    return _lowest_first(rows, result._unplaced(rows))
+
+
+def _lowest_first(rows, among: np.ndarray) -> list:
+    """The row positions ``among`` marks, lowest figure first. The first row
+    wins a tie."""
+    at = np.flatnonzero(among)
+    return [int(i) for i in at[np.argsort(rows.alpha[at], kind="stable")]]
 
 
 def _slice_names(result, slices: list) -> str:
@@ -3861,6 +4114,36 @@ def _slice_names(result, slices: list) -> str:
     if more:
         return f"slices {', '.join(names)} and {more} more"
     return f"slices {', '.join(names[:-1])} and {names[-1]}"
+
+
+def _label_more(result, thin: list) -> str:
+    """The request for more labels from the thin slices and from those with
+    no interval, or nothing.
+
+    Every judge finding with a thin slice below the overall interval asks for
+    it, in the same words whatever the larger slices do. So does every one
+    with a slice that has a figure below that interval and none of its own,
+    since nothing places it.
+    """
+    bare = _bare_slices(result)
+    asked = thin or bare
+    if not asked:
+        return ""
+    text = (
+        f" Have humans label more items from {_slice_names(result, asked)} "
+        f"before any ranking leans on {'it' if len(asked) == 1 else 'them'}."
+    )
+    if thin and bare:
+        text += (
+            f" The same goes for {_slice_names(result, bare)}, which "
+            f"{'has' if len(bare) == 1 else 'have'} no interval."
+        )
+    return text
+
+
+def _with_label_more(finding: Finding, result, thin: list) -> Finding:
+    """A finding the agreement check shares, with that request at its end."""
+    return _replace(finding, detail=finding.detail + _label_more(result, thin))
 
 
 def _slice_low(row) -> float:
@@ -3905,9 +4188,12 @@ def _slice_finding(result, threshold: float) -> Finding:
     Every slice the rule counts is read against the line, lowest figure
     first. The finding names up to three of those that fall short and
     counts the rest, and its title says how many fell short. The module
-    summary in the detail describes the slice ``worst_slice`` names, so the
-    lead gives the figure and interval of each other slice it names. When
-    the slice ``worst_slice`` names clears the line, the lead says so.
+    summary in the detail describes the slice ``worst_slice`` names, and
+    the lead adds the interval it read there. It gives the figure and
+    interval of each other slice it names. When the slice ``worst_slice``
+    names clears the line, the lead says so.
+    Slices of fewer than 30 items below the overall interval are named the
+    same way, called provisional, and left out of the count in the title.
 
     The detail also says where the whole eval sits against the line, so a
     report that supplies slices never drops the verdict on the line it set.
@@ -3968,16 +4254,33 @@ def _slice_finding(result, threshold: float) -> Finding:
             f"comparison is used to pick anything, and set judge_threshold "
             f"from the decision the judge is used for."
         )
+    thin = _thin_slices(result)
+    if thin:
+        few = _slice_names(result, thin)
+        action += f" S{few[1:]} " + (
+            "holds fewer than 30 items, so what this finding says of it is "
+            "provisional." if len(thin) == 1 else
+            "hold fewer than 30 items each, so what this finding says of "
+            "them is provisional."
+        )
+    action += _label_more(result, thin)
+    # The note and the ends speak of the overall interval, so they come
+    # before the interval of any slice.
     lead = (
         "The judge is standing in for the humans across the whole eval, so "
         "it has to track them everywhere the eval draws a conclusion."
         + where
-        + _slice_readings(result, counted, failing, threshold)
         + _threshold_note(
-            threshold,
-            "The severity here reads the slice" + ("" if one else "s"),
+            result, threshold,
+            f"The severity here reads the slice{'' if one else 's'} against "
+            f"the line this report set.",
         )
-        + _ends_on_the_line(result, threshold)
+        + _ends_on_the_line(
+            result, threshold, "the interval on the whole eval"
+        )
+        + _slice_readings(result, counted, failing, threshold)
+        + _readings_of(result, thin, threshold)
+        + _names_behind_a_count(result)
     )
     return Finding(
         check="judge",
@@ -3996,83 +4299,221 @@ def _slice_readings(result, counted: list, failing: list,
     """What the module summary does not say about the slices read here.
 
     The module summary describes the slice ``worst_slice`` names, which is
-    the first counted slice. Each other slice the finding names gets its
-    figure and its interval, or the reason it has none. When the first
-    counted slice clears the line, this gives the start of its interval,
-    since the summary gives only where it tops out.
+    the first counted slice, and gives only the top of its interval. When
+    that slice falls short, this gives both ends, since its figure and that
+    top can both sit above the line. When it clears the line, this gives the
+    start. It has the lowest figure only when no slice the rule passed over
+    has one as low. Each other slice the finding names gets its figure and
+    its interval, or the reason it has none. The module summary names one
+    other slice below the overall interval and only counts several, so the
+    ones that clear the line are named here then.
     """
+    text = _readings_of(result, failing, threshold)
     lines = (threshold, *_CONVENTIONAL_LINES)
-    text = ""
-    for at in failing[:_SLICES_NAMED]:
-        if at == counted[0]:
-            continue
-        row = result.by_slice.iloc[at]
+    clear = [at for at in counted if at not in failing]
+    if counted[0] in clear:
+        row = result.by_slice.iloc[counted[0]]
+        lowest = result._as_low_as(result._slice_rows(), counted[0]).sum() == 1
         text += (
-            f" Slice {str(row['slice'])!r} agrees at "
-            f"{_agree(float(row['agreement']))} on {int(row['n_items'])} "
-            f"items, below the overall interval"
+            f" Slice {str(row['slice'])!r} "
+            + ("has the lowest figure" if lowest
+               else "sits below the overall interval too")
+            + f", and its own interval starts at "
+            f"{_agree(_slice_low(row), lines)}, above the line."
         )
+        clear = clear[1:]
+    if not clear or len(counted) == 2:
+        return text
+    name = _slice_names(result, clear)
+    if len(clear) == 1:
+        return text + (
+            f" S{name[1:]} sits below the overall interval too, and its own "
+            f"interval starts at "
+            f"{_agree(_slice_low(result.by_slice.iloc[clear[0]]), lines)}, "
+            f"above the line."
+        )
+    return text + (
+        f" S{name[1:]} sit below the overall interval too, and their own "
+        f"intervals start above the line."
+        + _lowest_of(result, clear, "ci_low", "lowest start", lines)
+    )
+
+
+def _lowest_of(result, slices: list, column: str, words: str,
+               lines: tuple) -> str:
+    """The lowest figure among several slices, and the slice it is on.
+
+    When others share it, this says how many do and names none, since no one
+    slice is the lowest then. Figures that differ only by rounding are
+    shared, by the rule the module summary uses.
+    """
+    values = result.by_slice[column].to_numpy(dtype=float, na_value=np.nan)
+    first = min(slices, key=lambda at: values[at])
+    shared = sum(
+        _no_change(values[first], values[at], values[at] - values[first])
+        for at in slices
+    )
+    if shared == 1:
+        where = f"slice {str(result.by_slice.iloc[first]['slice'])!r}"
+    elif shared < len(slices):
+        where = f"{shared} of them"
+    else:
+        where = "both of them" if shared == 2 else f"all {shared} of them"
+    return f" The {words} is {_agree(values[first], lines)}, on {where}."
+
+
+def _readings_of(result, slices: list, threshold: float) -> str:
+    """The figure, the items and the interval of each slice named.
+
+    ``slices`` are rows below the overall interval, and the first three are
+    the ones named. The detail carries the module summary, which gives the
+    figure and the items of the slice it describes and the reason when that
+    slice has no interval. So only the interval of that one is given here,
+    both ends of it. A slice read as fixed has no interval, and this says
+    why. An interval with no width clears no line wherever it sits, and this
+    says why too.
+    """
+    # The top of a slice's interval is read against the overall lower bound,
+    # so it never prints as that bound.
+    lines = (threshold, *_CONVENTIONAL_LINES, result.ci_low)
+    text = ""
+    for at in slices[:_SLICES_NAMED]:
+        row = result.by_slice.iloc[at]
+        name = repr(str(row["slice"]))
         low = _slice_low(row)
         high = float("nan") if pd.isna(row["ci_high"]) else float(
             row["ci_high"]
         )
+        ends = ""
         if math.isfinite(low) and math.isfinite(high):
-            text += (
-                f", and its own interval runs from {_agree(low, lines)} to "
-                f"{_agree(high, lines)}."
+            # An end on the line prints as the line does.
+            start, stop = (
+                _line(end) if end == threshold else _agree(end, lines)
+                for end in (low, high)
             )
+            ends = f"runs from {start} to {stop}."
+            if low == high:
+                ends += (
+                    " That interval has no width, so it measures no sampling "
+                    "error."
+                )
+        if at == result._lead_slice():
+            text += f" The interval on slice {name} {ends}" if ends else ""
+            continue
+        text += (
+            f" Slice {name} agrees at {_agree(float(row['agreement']))} on "
+            f"{int(row['n_items'])} items, below the overall interval"
+        )
+        if ends:
+            text += f", and its own interval {ends}"
         else:
             text += (
                 ". Every item in it carries the same two labels, so no "
                 "resample can move that figure and it has no interval."
             )
-    if counted[0] not in failing:
-        row = result.by_slice.iloc[counted[0]]
-        text += (
-            f" Slice {str(row['slice'])!r} has the lowest figure, and its own "
-            f"interval starts at {_agree(_slice_low(row), lines)}, above the "
-            f"line."
-        )
     return text
 
 
-def _trailing_slice(result, counted: list, threshold: float, lead: str,
-                    low: float) -> tuple:
-    """The lead and action of a pass beside counted slices that all clear
-    the line too.
+def _names_behind_a_count(result) -> str:
+    """The slices the module summary counts and gives no name, by name.
+
+    A report holds no table of slices, so a count alone would leave its
+    reader unable to find them. Two kinds change no title or severity and
+    are named only here. One has a figure as low as the slice the summary
+    describes and does not sit below the overall interval, nearly always
+    because its own interval reaches that one. The other has a figure below
+    the overall interval and no interval to place it with. The three lowest
+    of each kind are named and the rest counted, as with the slices below
+    the interval. The module summary names such a slice itself when it is
+    the only one it speaks of.
+    """
+    rows = result._slice_rows()
+    text = ""
+    wide = _lowest_first(rows, result._counted_wide_slices)
+    if wide:
+        name = _slice_names(result, wide)
+        lead = repr(str(result.by_slice.iloc[result._lead_slice()]["slice"]))
+        reach = bool(rows.interval[wide].all())
+        apart = " and cannot be placed below the overall interval."
+        if len(wide) == 1:
+            row = result.by_slice.iloc[wide[0]]
+            text += (
+                f" S{name[1:]} has a figure as low as that of slice {lead} or "
+                f"lower, {_agree(float(row['agreement']))} on "
+                f"{int(row['n_items'])} items,"
+                + (" and its own interval reaches the overall one." if reach
+                   else apart)
+            )
+        else:
+            text += (
+                f" S{name[1:]} have figures as low as that of slice {lead} or "
+                f"lower"
+                + (", and their own intervals reach the overall one." if reach
+                   else apart)
+                + _lowest_of(result, wide, "agreement", "lowest", ())
+            )
+    if not result._counts_an_unplaced_slice:
+        return text
+    bare = _bare_slices(result)
+    name = _slice_names(result, bare)
+    if len(bare) == 1:
+        row = result.by_slice.iloc[bare[0]]
+        return text + (
+            f" S{name[1:]} has a figure below the overall interval, "
+            f"{_agree(float(row['agreement']), (result.ci_low,))} on "
+            f"{int(row['n_items'])} items, and no interval of its own."
+        )
+    return text + (
+        f" S{name[1:]} have figures below the overall interval and no "
+        f"interval of their own."
+        + _lowest_of(result, bare, "agreement", "lowest", (result.ci_low,))
+    )
+
+
+def _trailing_sentence(result, counted: list, threshold: float) -> str:
+    """What a finding says of counted slices that all clear the line.
 
     Each slice sits wholly below the overall interval and its own interval
     sits wholly above the line, so it trails the rest of the data without
-    falling short of the line. ``low`` is the lowest of the lower ends of
-    the overall interval and of these slices, which is what the pass rests
-    on. The module summary prints no lower end for a slice, so this gives
-    the lowest one.
+    falling short of the line. The module summary prints no lower end for a
+    slice, so this gives the lowest one. Empty when no slice is counted.
     """
+    if not counted:
+        return ""
     lines = (threshold, *_CONVENTIONAL_LINES)
     name = _slice_names(result, counted)
     if len(counted) == 1:
         start = _agree(_slice_low(result.by_slice.iloc[counted[0]]), lines)
-        lead += (
+        return (
             f" Slice {name[6:]} trails the rest of the data, and its own "
             f"interval starts at {start}, above that line too."
         )
-    else:
-        row = result.by_slice.iloc[min(
-            counted, key=lambda at: _slice_low(result.by_slice.iloc[at])
-        )]
-        lead += (
-            f" S{name[1:]} trail the rest of the data, and each one's own "
-            f"interval starts above that line too. The lowest start is "
-            f"{_agree(_slice_low(row), lines)}, on slice "
-            f"{str(row['slice'])!r}."
-        )
+    return (
+        f" S{name[1:]} trail the rest of the data, and each one's own "
+        f"interval starts above that line too."
+        + _lowest_of(result, counted, "ci_low", "lowest start", lines)
+    )
+
+
+def _trailing_slice(result, counted: list, threshold: float, lead: str,
+                    low: float, more: str = "") -> tuple:
+    """The lead and action of a pass beside counted slices that all clear
+    the line too, as :func:`_trailing_sentence` says.
+
+    ``low`` is the lowest of the lower ends of the overall interval and of
+    these slices, which is what the pass rests on. ``more`` is as in
+    :func:`_pass_action`.
+    """
+    name = _slice_names(result, counted)
+    lead += _trailing_sentence(result, counted, threshold)
     keep = (
         f"Keep labelling a slice of items by hand each round, with items "
         f"from {name} in it, since a judge that drifts shows up nowhere "
         f"else."
     )
     if threshold >= _ALPHA_FLOOR or low > _ALPHA_FLOOR:
-        return lead, f"Nothing to do here. {keep}"
+        return lead, f"{more or 'Nothing to do here.'} {keep}"
+    keep = f"{more} {keep}" if more else keep
     return lead, (
         f"This clears the {_line(threshold)} line this report set and not the "
         f"conventional {_line(_ALPHA_FLOOR)} floor. Say in the report which "
@@ -4081,29 +4522,50 @@ def _trailing_slice(result, counted: list, threshold: float, lead: str,
     )
 
 
-def _thin_slice_finding(result, threshold: float, notes: str) -> Finding:
-    """A judge that clears the line, with only thin slices below its interval.
+def _thin_slice_finding(result, threshold: float) -> Finding:
+    """A judge that clears the line, with thin slices below its interval.
 
     Under 30 items a slice is too small for the critical finding and too
     plain to leave inside a pass, so this is a warning that names it and
-    calls it provisional. When the judge does not clear the line the overall
-    verdict is a warning already, and its detail carries the same sentence
-    about the slice through the module summary.
+    calls it provisional. Larger slices below the interval too all clear
+    the line when this is given, and the lead says so. They change nothing
+    it says of the thin ones. The module summary gives the figure of one
+    slice and the top of its interval, so the lead gives both ends of it and
+    the figure and interval of each other thin slice named. The judge clears
+    the line whatever the thin slices do, so the note on that line says the
+    title and severity come from them.
+
+    When the judge does not clear the line the overall verdict is a warning
+    already, and when a larger slice falls short the finding is critical.
+    Both end on the same request for labels as this one.
     """
-    thin = result._provisional_slice
+    thin = _thin_slices(result)
+    one = len(thin) == 1
+    sits = (
+        "a thin slice of the data sits" if one
+        else f"{len(thin)} thin slices of the data sit"
+    )
+    notes = _threshold_note(
+        result, threshold,
+        f"This finding reads it against the line this report set, and takes "
+        f"its title and severity from the thin slice{'' if one else 's'} "
+        f"below it.",
+    ) + _ends_on_the_line(result, threshold)
     return Finding(
         check="judge",
         severity="warning",
-        title=_THIN_SLICE_TITLE,
+        title=_thin_slice_title(len(thin)),
         detail=_detail(
             f"The interval on the judge's agreement with the humans sits "
             f"wholly above the {_line(threshold)} this report is holding it "
-            f"to, and a thin slice of the data sits wholly below that "
-            f"interval." + notes,
+            f"to, and {sits} wholly below that interval." + notes
+            + _trailing_sentence(result, _counted_slices(result), threshold)
+            + _readings_of(result, thin, threshold)
+            + _names_behind_a_count(result),
             result,
-            f"This finding is provisional, since it rests on a slice that "
-            f"thin. Have humans label more items from slice "
-            f"{str(thin['slice'])!r} before any ranking leans on it.",
+            f"This finding is provisional, since it rests on "
+            f"{'a slice' if one else 'slices'} that thin."
+            + _label_more(result, thin),
         ),
         result=result,
     )
@@ -4457,7 +4919,7 @@ def _length_finding(judge_data: dict, cfg: AuditConfig):
         # Neither half is here. human_preferences sharpens this check and
         # nothing else, so given alone it would otherwise go unused without
         # a word.
-        if judge_data.get("human_preferences") is not None:
+        if "human_preferences" in judge_data:
             return (
                 "The judge mapping has human_preferences and no preferences "
                 "or lengths. Pass the judge's preferences and lengths for the "

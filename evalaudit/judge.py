@@ -57,6 +57,7 @@ from .agreement import (
     _LEVELS,
     _LONGEST_QUOTE,
     _Units,
+    _bool_and_number,
     _bootstrap,
     _closed,
     _codes,
@@ -66,6 +67,7 @@ from .agreement import (
     _quoted,
     _rating_column,
     _refuse_mixed_ids,
+    _refuse_true_beside_one,
     _without_0d_arrays,
 )
 from .pairwise import _TIE, _is_tie, _plain_columns
@@ -281,7 +283,10 @@ def judge_validation(
         carries a rating. A column that mixes text ids with ids of another
         type is refused, as ``rater_agreement`` refuses one, and so is
         ``item_ids``. Rater 7 and rater '7' would be two raters, and that
-        rater would agree with itself. Every row for an item has to carry
+        rater would agree with itself. A mix of booleans and numbers is
+        refused too, within a column, within ``item_ids`` or between
+        ``item_ids`` and ``item_id``, since True and 1 are equal in Python
+        and would be read as one id. Every row for an item has to carry
         the same ``cluster_id``, and the frame has to have at least one row.
         A row with a missing rating is no label. Nominal labels only for
         now.
@@ -560,11 +565,12 @@ def _check_slice_labels(slices: np.ndarray) -> None:
             f"{first_of['text']!r} and {other!r}. Give every slice label as "
             f"text."
         )
-    if "bool" in first_of and "number" in first_of:
+    mixed = _bool_and_number(slices)
+    if mixed is not None:
         raise ValueError(
             f"slices must not mix booleans and numbers, got "
-            f"{first_of['bool']!r} and {first_of['number']!r}. Give every "
-            f"slice label as text."
+            f"{_plain_label(mixed[0])!r} and {_plain_label(mixed[1])!r}. Give "
+            f"every slice label as text."
         )
 
 
@@ -641,6 +647,13 @@ def _checked_baseline(frame, item_ids, n_positions):
             f"position {first} counting from 0", _WHY_AN_ID_IN_ITEM_IDS,
         ))
     _refuse_mixed_ids(ids.to_numpy(), "item_ids", "the ids")
+    # Each side can hold one kind and still find the other side's items.
+    _refuse_true_beside_one(
+        np.concatenate([
+            ids.to_numpy(dtype=object), data["item_id"].to_numpy(dtype=object),
+        ]),
+        "item_ids and human_baseline item_id", "both", "id",
+    )
     repeated = ids.duplicated()
     if repeated.any():
         raise ValueError(
@@ -1053,7 +1066,9 @@ def position_bias(
     pair, so most of the judgements would go unused. A ``pair_id`` column
     that mixes strings with other types is refused, since 7 in one file and
     "7" in another would be two pairs. So is a mix across ``option_a`` and
-    ``option_b``, which are read together.
+    ``option_b``, which are read together. A mix of booleans and numbers is
+    refused too, in ``pair_id`` and across the options and ``winner``, since
+    True and 1 are equal in Python and would be read as one.
 
     Repeats. Judging one pair again does not give a second independent
     judgement, so each pair counts once. In the randomised design that is
@@ -1149,6 +1164,12 @@ def _clean_comparisons(comparisons: pd.DataFrame) -> pd.DataFrame:
     _refuse_mixed_ids(
         options.to_numpy(), "option_a and option_b",
         "both columns and the winner column", noun="output",
+    )
+    # The winner names one of the two, so True would find the output 1.
+    winners = data["winner"].astype(object)
+    _refuse_true_beside_one(
+        pd.concat([options, winners[winners.notna()]]).to_numpy(),
+        "option_a, option_b and winner", "the three columns", "output",
     )
 
     same = data["option_a"] == data["option_b"]
@@ -1450,10 +1471,11 @@ def length_bias(
     preferences
         Which option the judge picked, one per pair. Either 0 and 1, True
         and False, or the strings ``"A"`` and ``"B"``, where 1, True and
-        ``"A"`` mean the first option. Booleans can be Python, numpy or
-        pandas nullable ones. It is read as one pick per pair, the way
-        ``judge_validation`` reads labels, so a string, a dict, a set and a
-        2-D array are refused.
+        ``"A"`` mean the first option. The letters are read in either case
+        and with spaces around them ignored, so ``"a"`` and ``" A"`` are
+        ``"A"``. Booleans can be Python, numpy or pandas nullable ones. It
+        is read as one pick per pair, the way ``judge_validation`` reads
+        labels, so a string, a dict, a set and a 2-D array are refused.
     lengths
         An (n, 2) array or two-column frame of the two options' lengths in
         characters. The summary reads them as characters and reports the
@@ -1704,7 +1726,8 @@ def _as_choice(values: Sequence, name: str) -> np.ndarray:
     """Preferences as a boolean, True where the first option was picked.
 
     True and False read as 1 and 0, whether they come as Python, numpy or
-    pandas nullable booleans.
+    pandas nullable booleans. "A" and "B" are read in either case, with
+    spaces around them ignored.
     """
     array = _as_labels(values, name)
     if array.size == 0:

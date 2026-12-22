@@ -1,5 +1,6 @@
 [build-system]
-requires = ["hatchling"]
+# 1.26.0 is the first hatchling that reads license-files as a list.
+requires = ["hatchling>=1.26.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -11,10 +12,8 @@ requires-python = ">=3.9"
 license = { text = "MIT" }
 # Without this, hatchling ships every root file its default globs match,
 # LICEN[CS]E*, COPYING*, NOTICE* and AUTHORS*, in both archives, whatever
-# the include lists below say. The table form is the one hatchling read
-# before it took up PEP 639, and it still reads it, so it holds whichever
-# hatchling the unpinned build-system line installs.
-license-files = { paths = ["LICENSE"] }
+# the include lists below say.
+license-files = ["LICENSE"]
 authors = [{ name = "Hezron Mokaya", email = "ondibahezron@gmail.com" }]
 keywords = ["llm", "evaluation", "statistics", "inter-rater-reliability", "krippendorff", "bradley-terry", "llm-as-judge", "annotation-quality"]
 classifiers = [

@@ -406,4 +406,33 @@ def test_only_the_license_ships_as_a_license_file(tmp_path):
     for text in (sdist_meta, wheel_meta):
         named = [line for line in text.splitlines()
                  if line.startswith("License-File:")]
-        assert named == ["License-File: LICENSE"]
+        # The field came with core metadata 2.4. hatchling 1.26, the oldest
+        # the build accepts, writes 2.3 and ships the file without it.
+        (version,) = [line.split(":")[1] for line in text.splitlines()
+                      if line.startswith("Metadata-Version:")]
+        has_the_field = tuple(map(int, version.split("."))) >= (2, 4)
+        assert named == (["License-File: LICENSE"] if has_the_field else [])
+
+
+@needs_tomllib
+def test_license_files_is_the_list_pep_639_asks_for():
+    """A table under license-files is the form hatchling read before it took
+    up PEP 639. The standard form is a list of globs."""
+    with open(ROOT / "pyproject.toml", "rb") as f:
+        project = tomllib.load(f)["project"]
+    assert project["license-files"] == ["LICENSE"]
+
+
+@needs_tomllib
+def test_the_build_asks_for_a_hatchling_that_reads_the_list():
+    """hatchling 1.25.0 stops on the list with "Field
+    `project.license-files` must be a table". 1.26.0 is the first release
+    that builds with it. Both were tried with python -m build."""
+    requirements = pytest.importorskip("packaging.requirements")
+    with open(ROOT / "pyproject.toml", "rb") as f:
+        (line,) = tomllib.load(f)["build-system"]["requires"]
+    wanted = requirements.Requirement(line)
+    assert wanted.name == "hatchling"
+    assert not wanted.specifier.contains("1.25.0")
+    assert wanted.specifier.contains("1.26.0")
+    assert wanted.specifier.contains("1.33.0")

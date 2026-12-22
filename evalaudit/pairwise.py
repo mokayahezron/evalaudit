@@ -38,7 +38,12 @@ from ._types import (
     _plain_label,
     _plural,
 )
-from .agreement import _closed, _quoted, _refuse_mixed_ids
+from .agreement import (
+    _closed,
+    _quoted,
+    _refuse_mixed_ids,
+    _refuse_true_beside_one,
+)
 from .compare import _paired_minimum
 
 __all__ = ["bradley_terry", "to_elo"]
@@ -126,7 +131,9 @@ def bradley_terry(
         count as two judgements and nothing is deduplicated. Item ids that
         mix text with other types are refused, since 7 and "7" would count
         as two items. Model names must be present on every row and must all
-        be text or all be numbers.
+        be text or all be numbers. Item ids that mix booleans with numbers
+        are refused too, and so is a boolean winner beside numbered models,
+        since True and 1 are equal in Python and would be read as one.
     ties
         ``"split"`` gives half a win to each side. ``"drop"`` discards the
         tied comparisons. The choice is not cosmetic. Splitting pulls every
@@ -611,6 +618,15 @@ def _clean(comparisons: pd.DataFrame) -> pd.DataFrame:
         )
 
     tie = _is_tie(data["winner"])
+    # The winner names one of the two, so True, meant as "model_a won",
+    # would find the model 1.
+    _refuse_true_beside_one(
+        pd.concat([
+            data["model_a"].astype(object), data["model_b"].astype(object),
+            data["winner"][~tie].astype(object),
+        ]).to_numpy(),
+        "model_a, model_b and winner", "the three columns", "model",
+    )
     on_offer = (data["winner"] == data["model_a"]) | (
         data["winner"] == data["model_b"]
     )
@@ -659,6 +675,10 @@ def _pick_reference(models, counts, reference) -> str:
     The choice moves nothing except which model reads zero.
     """
     if reference is not None:
+        _refuse_true_beside_one(
+            pd.Series([reference, *models], dtype=object).to_numpy(),
+            "reference and the model names", "both", "model",
+        )
         if reference not in models:
             raise ValueError(
                 f"reference {reference!r} is not one of the models compared: "

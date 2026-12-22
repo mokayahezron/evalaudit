@@ -11557,14 +11557,16 @@ TOP_NOTE = " Do not read the top of the table as a failure."
      + HEADLINE + " 3 slices with figures as low or lower were passed over, "
      "because each holds fewer than 30 items, has no interval or has an "
      "interval that reaches that bound."),
-    # Three that count.
+    # Three that count, and a thin one that sits below too. Changed in
+    # 0.7.0. The summary left 'thin' out only because 'a' was counted.
     ([_slice_row("a", 60, 0.1, -0.1, 0.3), _slice_row("b", 60, 0.2, -0.1, 0.3),
       _slice_row("c", 60, 0.3, -0.1, 0.4), _slice_row("thin", 9, 0.4, 0.3, 0.5)],
      "a",
      " Worst slice 'a' agrees at 0.100 on 60 items, and its interval tops out "
      "at 0.300, clear of the 0.600 lower bound on the overall figure."
      + HEADLINE + " 2 other slices of at least 30 items sit below that bound "
-     "too."),
+     "too. Slice 'thin' sits below that bound as well on 9 items, fewer than "
+     "the 30 a slice needs before it is named."),
     # Only thin ones count, and a larger slice with a lower figure does not.
     ([_slice_row("rare", 40, -0.9, kind="undefined"),
       _slice_row("flip", 5, -0.8, kind="fixed"),
@@ -13115,3 +13117,550 @@ def test_a_length_with_no_plain_repr_is_named_by_its_type(
         assert message == expected
         assert not re.search(r"0x[0-9A-Fa-f]{4,}", message)
         assert "<" not in message
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. The spellings of a pick that length_bias takes. 'A' and 'B' are
+# read in either case, with spaces around them ignored, as 0.6.0 read them.
+# Nothing pinned that, so a change that stopped either one went unseen.
+# --------------------------------------------------------------------------
+
+_SPELLED_PICKS = [True, False, True, True, False, True, False, False, True,
+                  False]
+_SPELLED_LENGTHS = [[90, 40], [30, 80], [70, 60], [20, 55], [45, 85],
+                    [95, 25], [65, 50], [15, 75], [88, 33], [52, 58]]
+
+
+@pytest.mark.parametrize("first, second", [
+    ("A", "B"), ("a", "b"), ("a", "B"), ("A", "b"),
+    (" A", "B"), ("A ", "B"), ("A", " B "), ("\tA\n", "B"),
+    (" a", "b "), (np.str_("a"), np.str_(" B")),
+], ids=["as-documented", "lower", "lower-a", "lower-b", "space-before",
+        "space-after", "spaces-around-b", "tab-and-newline",
+        "lower-and-spaces", "numpy"])
+@pytest.mark.parametrize("wrap", [list, np.array, pd.Series],
+                         ids=["list", "array", "series"])
+def test_a_and_b_picks_are_read_in_either_case_with_spaces_ignored(
+    first, second, wrap
+):
+    picks = wrap([first if chose_a else second for chose_a in _SPELLED_PICKS])
+    human = [chose_a != (k in (2, 6)) for k, chose_a in enumerate(_SPELLED_PICKS)]
+    spelled_human = wrap([first if chose_a else second for chose_a in human])
+    expected = length_bias(_SPELLED_PICKS, _SPELLED_LENGTHS, human)
+    r = length_bias(picks, _SPELLED_LENGTHS, spelled_human)
+    # Every pick but those at rows 3 and 6 goes to the longer answer,
+    # counted by hand.
+    assert r.longer_rate == 0.8
+    assert r.n_disagreements == 2
+    assert dataclasses.astuple(r) == pytest.approx(
+        dataclasses.astuple(expected), nan_ok=True
+    )
+
+
+def test_one_column_can_hold_every_spelling_of_a_pick():
+    spelled = [" a", "b", "A", "a ", "B ", "A", " B", "b", " A ", "B"]
+    r = length_bias(spelled, _SPELLED_LENGTHS)
+    assert r.longer_rate == 0.8
+    assert r.n == 10
+
+
+@pytest.mark.parametrize("bad", ["", " ", "AB", "A B", "A.", "option A", "C"])
+def test_a_pick_that_is_neither_letter_is_refused(bad):
+    picks = ["A", "B"] * 4 + ["A", bad]
+    with pytest.raises(ValueError, match="must take exactly two values"):
+        length_bias(picks, _SPELLED_LENGTHS)
+
+
+def test_the_docstring_says_how_a_letter_pick_is_read():
+    doc = " ".join(length_bias.__doc__.split())
+    assert (
+        "The letters are read in either case and with spaces around them "
+        "ignored, so ``\"a\"`` and ``\" A\"`` are ``\"A\"``."
+    ) in doc
+
+
+# --------------------------------------------------------------------------
+# 0.7.0. A slice with a figure below the overall interval and no interval of
+# its own is in the slice sentence whatever the other slices do. It was said
+# only when no slice could be placed below and the lowest slice was not one
+# whose interval reaches the overall one. A second slice took it out.
+# --------------------------------------------------------------------------
+
+UNPLACED_ONE = (
+    " Slice 'u' agrees at 0.300 on 40 items and has no interval to place it "
+    "with."
+)
+# What sits beside 'u', which has a figure of 0.3 and no interval, against an
+# overall interval of 0.6 to 0.8.
+BESIDE_UNPLACED = {
+    "nothing-below": [_slice_row("b", 60, 0.9, 0.85, 1.0)],
+    "counted": [_slice_row("a", 60, 0.1, -0.1, 0.3)],
+    "thin": [_slice_row("t", 20, 0.1, -0.1, 0.3)],
+    "counted-and-thin": [
+        _slice_row("a", 60, 0.1, -0.1, 0.3), _slice_row("t", 20, 0.2, 0.0, 0.4),
+    ],
+    "fixed": [_slice_row("f", 40, -0.975, kind="fixed")],
+    "fixed-thin": [_slice_row("f", 5, -0.8, kind="fixed")],
+    "lowest-overlaps": [_slice_row("w", 60, 0.2, -0.1, 0.7)],
+    "lowest-undefined-too": [
+        _slice_row("a", 60, 0.1, -0.1, 0.3),
+        _slice_row("lower", 40, 0.05, kind="undefined"),
+    ],
+    "no-other-figure": [_slice_row("flat", 40, NAN, kind="none")],
+}
+
+
+@pytest.mark.parametrize("beside", BESIDE_UNPLACED.values(),
+                         ids=list(BESIDE_UNPLACED))
+def test_what_is_said_of_a_slice_with_no_interval_never_depends_on_another(
+    beside
+):
+    r = _slice_result([_slice_row("u", 40, 0.3, kind="undefined"), *beside])
+    assert r.summary().count(UNPLACED_ONE) == 1
+    # The note on a slice at or above the bound stays out, whoever is below.
+    above = _slice_result([_slice_row("u", 40, 0.6, kind="undefined"), *beside])
+    assert "no interval to place" not in above.summary()
+
+
+def test_the_slice_sentences_with_an_unplaced_slice_read_in_full():
+    u = _slice_row("u", 40, 0.3, kind="undefined")
+    v = _slice_row("v", 12, 0.4, kind="undefined")
+    a = _slice_row("a", 60, 0.1, -0.1, 0.3)
+    named = (
+        " agrees at 0.100 on 60 items, and its interval tops out at 0.300, "
+        "clear of the 0.600 lower bound on the overall figure." + HEADLINE
+    )
+    assert _slice_result([a, u]).summary().endswith(
+        " Worst slice 'a'" + named + UNPLACED_ONE
+    )
+    two = (
+        " slices have a figure below that bound and no interval to place "
+        "them with."
+    )
+    assert _slice_result([a, u, v]).summary().endswith(
+        " Worst slice 'a'" + named + " 2" + two
+    )
+    # A slice with a figure as low is counted as passed over, so the count
+    # after it is of the others.
+    low = _slice_row("low", 50, -0.2, kind="undefined")
+    passed = (
+        " Slice 'low' has a lower figure, -0.200 on 50 items, and was passed "
+        "over because it has no interval."
+    )
+    assert _slice_result([a, low]).summary().endswith(
+        " Slice 'a'" + named + passed
+    )
+    assert _slice_result([a, low, u]).summary().endswith(
+        " Slice 'a'" + named + passed + UNPLACED_ONE
+    )
+    assert _slice_result([a, low, u, v]).summary().endswith(
+        " Slice 'a'" + named + passed + " 2 other" + two
+    )
+    # The lowest slice reaches the overall interval.
+    wide = _slice_row("w", 60, 0.2, -0.1, 0.7)
+    overlap = (
+        " The lowest slice 'w' runs up to 0.700 against a lower bound of "
+        "0.600 " + REFUSES_FOR_OVERLAP + " Something is always last."
+    )
+    assert _slice_result([wide, u]).summary().endswith(
+        overlap + UNPLACED_ONE + TOP_NOTE
+    )
+    assert _slice_result([wide, u, v]).summary().endswith(
+        overlap + " 2" + two + TOP_NOTE
+    )
+    # No slice carries an interval, so no sentence before this one gives the
+    # bound.
+    assert _slice_result([u, v]).summary().endswith(
+        " 2 slices have a figure below the 0.600 lower bound on the overall "
+        "figure and no interval to place them with. " + REFUSES_FOR_NO_FIGURE
+        + TOP_NOTE
+    )
+
+
+def test_an_unplaced_figure_never_prints_as_the_bound_it_sits_below():
+    """0.59996 prints as 0.600 at three places, which is where the overall
+    lower bound prints."""
+    r = _slice_result([
+        _slice_row("a", 60, 0.1, -0.1, 0.3),
+        _slice_row("u", 40, 0.59996, kind="undefined"),
+    ])
+    assert (
+        " Slice 'u' agrees at 0.59996 on 40 items and has no interval to "
+        "place it with."
+    ) in r.summary()
+    assert "clear of the 0.600 lower bound" in r.summary()
+    # With no slice below, the bound prints apart from the figure too.
+    r = _slice_result([
+        _slice_row("u", 40, 0.59996, kind="undefined"),
+        _slice_row("b", 60, 0.9, 0.85, 1.0),
+    ], low=0.60004)
+    assert "No slice can be placed below the 0.60004 lower bound" in r.summary()
+    assert " Slice 'u' agrees at 0.59996 on 40 items and" in r.summary()
+
+
+@pytest.mark.parametrize("beside", [
+    [], [("A", 60, 40)], [("T", 20, 16)], [("C", 600, 60)],
+    [("C", 600, 60), ("T", 20, 16)],
+], ids=["alone", "counted", "thin", "clears", "clears-and-thin"])
+def test_a_slice_whose_resamples_were_undefined_stays_in_the_summary(beside):
+    """Slice 'U' holds 40 items. The humans failed 2 and the judge passed all
+    40, so its alpha is -0.013 and more than a tenth of its resamples hold
+    neither fail. Which other slice sits below made it vanish."""
+    human = [0] * 2 + [1] * 38 + [i % 2 for i in range(3000)]
+    judge = [1] * 40 + [i % 2 for i in range(3000)]
+    slices = ["U"] * 40 + ["rest"] * 3000
+    for name, n, wrong in beside:
+        labels = [i % 2 for i in range(n)]
+        human += labels
+        judge += [1 - x if i < wrong else x for i, x in enumerate(labels)]
+        slices += [name] * n
+    r = judge_validation(human, judge, slices=slices, seed=0)
+    u = r.by_slice.set_index("slice").loc["U"]
+    # 2 mismatches in 40 items, and 2 zeros in 80 labels.
+    assert u["agreement"] == pytest.approx(
+        1 - (2 / 40) / (2 * 2 * 78 / (80 * 79)), abs=1e-12
+    )
+    assert np.isnan(u["ci_high"]) and u["note"] == ""
+    said = {
+        # Slice 'C' is named and has a higher figure than 'U'.
+        ("C",): " Slice 'U' has a lower figure, -0.013 on 40 items, and was "
+                "passed over because it has no interval.",
+        ("C", "T"): " 2 slices with figures as low or lower were passed over, "
+                    "because each holds fewer than 30 items or has no "
+                    "interval.",
+    }.get(
+        tuple(name for name, _, _ in beside),
+        " Slice 'U' agrees at -0.013 on 40 items and has no interval to place "
+        "it with.",
+    )
+    assert r.summary().count(said) == 1
+    assert r.summary().count("no interval") == 1
+
+
+def test_every_unplaced_slice_is_counted_once_on_random_tables():
+    """By hand from the table. The slices with a figure below the overall
+    lower bound, no interval and no note, against what the summary names or
+    counts."""
+    rng = np.random.default_rng(2108)
+    seen = set()
+    for _ in range(3000):
+        rows = []
+        for k in range(int(rng.integers(2, 8))):
+            kind = str(rng.choice(["interval", "fixed", "undefined", "none"],
+                                  p=[0.4, 0.1, 0.4, 0.1]))
+            count = int(rng.choice([2, 5, 12, 29, 30, 31, 80]))
+            alpha = round(float(rng.uniform(-0.9, 1.0)), 1)
+            low = high = NAN
+            if kind == "fixed":
+                alpha = -1 + 1 / count
+            elif kind == "none":
+                alpha = NAN
+            elif kind == "interval":
+                low = alpha - float(rng.uniform(0.05, 0.6))
+                high = min(1.0, alpha + float(rng.uniform(0.05, 0.6)))
+            rows.append(_slice_row(f"s{k}", count, alpha, low, high, kind))
+        low = round(float(rng.uniform(-0.8, 0.8)), 2)
+        r = _slice_result(rows, low=low, high=low + 0.15)
+        text = r.summary()
+        unplaced = {
+            row["slice"]: row for row in rows
+            if row["ci_high"] != row["ci_high"] and row["note"] == ""
+            and row["agreement"] < low
+        }
+        named, thin = _brute_slice_rule(
+            list(r.by_slice.to_dict("records")), low
+        )
+        lead = named or thin
+        as_low = {
+            name for name, row in unplaced.items()
+            if lead and row["agreement"] <= lead["agreement"]
+        }
+        aside = set(unplaced) - as_low
+        one = re.findall(
+            r"Slice '(s\d)' agrees at (-?[\d.]+) on (\d+) items and has no "
+            r"interval to place it with\.", text)
+        many = re.findall(
+            r"(\d+) (other )?slices have a figure below (?:that bound|the "
+            r"-?[\d.]+ lower bound on the overall figure) and no interval to "
+            r"place them with\.", text)
+        assert len(one) == (len(aside) == 1) and len(many) == (len(aside) > 1)
+        if one:
+            row = unplaced[one[0][0]]
+            assert one[0][0] in aside
+            assert float(one[0][1]) == pytest.approx(row["agreement"], abs=5e-4)
+            assert int(one[0][2]) == row["n_items"]
+            seen.add("one")
+        if many:
+            assert int(many[0][0]) == len(aside)
+            assert bool(many[0][1]) is bool(as_low)
+            seen.add("many" + many[0][1])
+        for name in as_low:
+            # Passed over for a slice of 30 items or more, a thin one is said
+            # to be thin, which is reason enough.
+            thin_too = named and unplaced[name]["n_items"] < 30
+            assert (
+                "holds fewer than 30 items" if thin_too else "has no interval"
+            ) in re.search(
+                r"passed over,? because (?:it|each) ([^.]*)\.", text
+            ).group(1)
+            seen.add("as-low")
+        if aside:
+            seen.add(
+                "named" if named else "thin" if thin
+                else "overlap" if "runs up to" in text
+                else "none" if "No slice carries both" in text else "universal"
+            )
+    assert seen == {
+        "one", "many", "manyother ", "as-low", "named", "thin", "overlap",
+        "none", "universal",
+    }
+
+
+def test_the_docstrings_say_what_becomes_of_a_slice_with_no_interval():
+    rule = " ".join(JudgeValidation.slice_is_distinguishable.__doc__.split())
+    assert (
+        "A slice with no interval for any other reason is passed over. When "
+        "its figure is under the bound the summary names it, or counts it "
+        "beside others like it, whichever slices sit below."
+    ) in rule
+
+
+# ==========================================================================
+# 0.7.0. Two worked-out figures that round to one figure at three places are
+# printed to the place where they part. One was printed as the other plus the
+# gap between them cut to two figures, so its digits past the gap were the
+# other figure's own.
+# ==========================================================================
+
+def _parted(x, y):
+    """x and y as text at the fewest places past three that part them."""
+    from decimal import ROUND_HALF_EVEN, Decimal
+
+    a, b = Decimal(repr(float(x))), Decimal(repr(float(y)))
+    for places in range(4, 25):
+        step = Decimal(1).scaleb(-places)
+        shown = [str(v.quantize(step, ROUND_HALF_EVEN)) for v in (a, b)]
+        if shown[0] != shown[1]:
+            return tuple(shown)
+    raise AssertionError((x, y))
+
+
+@pytest.mark.parametrize("wrong, rest_wrong, top, low", [
+    (76, 48, "0.7895", "0.7900"), (84, 56, "0.7635", "0.7643"),
+])
+def test_a_slice_top_and_the_bound_it_clears_print_to_the_place_they_part(
+        wrong, rest_wrong, top, low):
+    """600 items in 'A' with 76 wrong and 800 in 'rest' with 48 wrong. The
+    summary said the interval of 'A' tops out at 0.7895377905079782. It is
+    0.7895419866239771, and the bound is 0.7900177905079782."""
+    human, judge, slices = [], [], []
+    for name, n, k in (("A", 600, wrong), ("rest", 800, rest_wrong)):
+        labels = [i % 2 for i in range(n)]
+        human += labels
+        judge += [1 - h if i < k else h for i, h in enumerate(labels)]
+        slices += [name] * n
+    r = judge_validation(human, judge, slices=slices, seed=0, n_boot=200)
+    row = r.by_slice.iloc[0]
+    assert row["slice"] == r.worst_slice == "A"
+    assert f"{row['ci_high']:.3f}" == f"{r.ci_low:.3f}"
+    assert _parted(row["ci_high"], r.ci_low) == (top, low)
+    assert (
+        f"and its interval tops out at {top}, clear of the {low} lower bound "
+        f"on the overall figure."
+    ) in r.summary()
+
+
+NEAR_PAIRS = [
+    (0.7895419866239771, 0.7900177905079782),
+    (0.60012345678, 0.60015432109),
+    (0.7123456789012345, 0.7123456789012399),
+    (0.4999512345, 0.50004987654),
+]
+
+
+@pytest.mark.parametrize("low, high", NEAR_PAIRS)
+def test_every_pair_of_near_figures_in_the_summary_parts(low, high):
+    """By hand. The two figures sit beside each other in the sentence on a
+    slice below the bound, on one read as fixed, on the lowest slice when it
+    overlaps, and on the human baseline."""
+    lower, higher = _parted(low, high)
+    above = _slice_row("b", 60, 0.95, 0.92, 1.0)
+    below = _slice_result([_slice_row("a", 60, 0.1, -0.1, low), above],
+                          low=high, high=0.9).summary()
+    assert (
+        f"tops out at {lower}, clear of the {higher} lower bound on the "
+        f"overall figure."
+    ) in below
+    fixed = _slice_result([_slice_row("a", 60, low, kind="fixed"), above],
+                          low=high, high=0.9).summary()
+    assert (
+        f"Worst slice 'a' agrees at {lower} on 60 items, below the {higher} "
+        f"lower bound on the overall figure."
+    ) in fixed
+    overlap = _slice_result([_slice_row("a", 60, 0.1, -0.1, high), above],
+                            low=low, high=0.9).summary()
+    assert (
+        f"runs up to {higher} against a lower bound of {lower} on the overall "
+        f"figure."
+    ) in overlap
+    baseline = dataclasses.replace(
+        _slice_result([above]), ties="category", baseline_judge_human=low,
+        baseline_human_human=high, baseline_difference=low - high,
+        baseline_n_items=100, baseline_n_clusters=100,
+    ).summary()
+    assert (
+        f"agrees with the human labels at alpha {lower} and the humans agree "
+        f"with each other at alpha {higher}."
+    ) in baseline
+
+
+@pytest.mark.parametrize("beside", ["below", "overlap", "neither"])
+def test_the_bound_parts_from_the_figure_of_a_slice_it_cannot_place(beside):
+    """By hand. Slice 'u' has no interval and a figure of 0.60012 under a
+    bound of 0.60045. It printed as 0.6001 beside a bound of 0.600."""
+    low, figure = 0.6004512345, 0.6001212345
+    shown, bound = _parted(figure, low)
+    rows = {
+        "below": [_slice_row("a", 60, 0.1, -0.1, 0.3)],
+        "overlap": [_slice_row("a", 60, 0.55, 0.4, 0.7)],
+        "neither": [],
+    }[beside]
+    text = _slice_result(
+        [_slice_row("u", 40, figure, kind="undefined"),
+         _slice_row("b", 60, 0.95, 0.92, 1.0)] + rows, low=low, high=0.9,
+    ).summary()
+    said = {
+        "below": f"tops out at 0.300, clear of the {bound} lower bound",
+        "overlap": f"runs up to 0.700 against a lower bound of {bound} on",
+        "neither": f"placed below the {bound} lower bound",
+    }[beside]
+    assert said in text
+    assert (
+        f" Slice 'u' agrees at {shown} on 40 items and has no interval to "
+        f"place it with."
+    ) in text
+
+
+def test_a_lower_figure_never_prints_above_the_one_it_is_lower_than():
+    """By hand. 'a' agrees at 0.80348 and the wide slice at 0.80312. The
+    summary gave 'a' as 0.803 and the lower figure as 0.80312."""
+    text = _slice_result([
+        _slice_row("a", 60, 0.8034812345, 0.7, 0.85),
+        _slice_row("wide", 31, 0.8031212345, 0.5, 0.95),
+        _slice_row("b", 600, 0.98, 0.96, 1.0),
+    ], low=0.9, high=0.95).summary()
+    assert "Slice 'a' agrees at 0.8035 on 60 items" in text
+    assert "Slice 'wide' has a lower figure, 0.8031 on 31 items" in text
+
+
+def test_a_figure_beside_a_worked_out_one_carries_its_own_digits():
+    """4,000 seeded pairs, each within a hair of the other. Every figure is
+    its value rounded at the places it prints. The two keep their order and
+    print to the same places, and one place fewer would not part them."""
+    from decimal import ROUND_HALF_EVEN, Decimal
+
+    from evalaudit._types import _agree
+
+    rng = np.random.default_rng(20)
+    parted = 0
+    for _ in range(4000):
+        x = float(rng.uniform(-0.9, 0.99))
+        y = x + float(rng.choice([-1, 1]) * 10 ** rng.uniform(-12, -3.3))
+        if x == y or min(abs(x), abs(y)) < 0.01:
+            continue
+        shown = _agree(x, (y,)), _agree(y, (x,))
+        a, b = map(Decimal, shown)
+        places = -a.as_tuple().exponent
+        assert places == -b.as_tuple().exponent, (x, y, shown)
+        for value, figure in ((x, a), (y, b)):
+            assert figure == Decimal(repr(value)).quantize(
+                Decimal(1).scaleb(-places), ROUND_HALF_EVEN
+            ), (x, y, shown)
+        assert (a < b) is (x < y) and a != b, (x, y, shown)
+        if places > 3:
+            assert shown == _parted(x, y)
+            parted += 1
+    assert parted > 2000
+
+
+@pytest.mark.parametrize("value, lines, shown", [
+    # A line with few digits prints as before, as the line and the gap.
+    (0.66704, (0.667,), "0.66704"),
+    (0.66696, (0.667,), "0.66696"),
+    (0.66712345, (0.667,), "0.66712"),
+    (0.6668, (0.667, 0.8), "0.6668"),
+    (-0.00004, (), "-0.00004"),
+    (0.99981234, (), "0.99981"),
+    (0.667, (0.667,), "0.667"),
+    # Near two lines at once, it keeps off both. 0.6669995 printed as 0.667
+    # beside a line of 0.6668.
+    (0.6669995, (0.6668, 0.667), "0.6669995"),
+    (0.6669995, (0.667, 0.6668), "0.6669995"),
+    # A short value beside a long line keeps the three places it prints at.
+    (0.79, (0.7904123456,), "0.790"),
+    (0.7900001, (0.7904123456,), "0.7900"),
+])
+def test_a_figure_beside_a_line_keeps_off_every_line(value, lines, shown):
+    from evalaudit._types import _agree
+
+    assert _agree(value, lines) == shown
+
+
+def test_a_figure_the_summary_calls_the_same_prints_at_three_places():
+    """By hand. The figure of 'wide' is two ulps under the 0.8012345678 of
+    'a'. That is rounding, so the summary says the two are the same, and
+    neither prints the digits that part them."""
+    alpha = 0.8012345678
+    near = alpha - 2 * float(np.spacing(alpha))
+    assert near < alpha
+    text = _slice_result([
+        _slice_row("a", 60, alpha, 0.7, 0.85),
+        _slice_row("wide", 31, near, 0.5, 0.95),
+        _slice_row("b", 600, 0.98, 0.96, 1.0),
+    ], low=0.9, high=0.95).summary()
+    assert " Slice 'a' agrees at 0.801 on 60 items, and its interval" in text
+    assert " Slice 'wide' has the same figure on 31 items and was" in text
+
+
+def test_a_top_on_the_bound_prints_as_the_bound_does():
+    """By hand. Slice 'a' tops out on the bound of 0.6004512345, and slice
+    'u' has a figure a hair under it. The bound prints to the place where it
+    parts from 'u', and the top is the same figure."""
+    low, figure = 0.6004512345, 0.6001212345
+    text = _slice_result([
+        _slice_row("a", 60, 0.55, 0.4, low),
+        _slice_row("u", 40, figure, kind="undefined"),
+        _slice_row("b", 60, 0.95, 0.92, 1.0),
+    ], low=low, high=0.9).summary()
+    assert "runs up to 0.6005 against a lower bound of 0.6005 on" in text
+    assert " Slice 'u' agrees at 0.6001 on 40 items" in text
+
+
+def test_the_bound_keeps_three_places_beside_slices_that_are_only_counted():
+    """By hand. Two slices sit a hair under the bound with no interval. The
+    summary counts them and prints no figure of theirs."""
+    rows = [_slice_row(name, 40, figure, kind="undefined")
+            for name, figure in (("u", 0.6001212345), ("v", 0.6002212345))]
+    text = _slice_result(
+        rows + [_slice_row("a", 60, 0.1, -0.1, 0.3),
+                _slice_row("b", 60, 0.95, 0.92, 1.0)],
+        low=0.6004512345, high=0.9,
+    ).summary()
+    assert "tops out at 0.300, clear of the 0.600 lower bound" in text
+    assert " 2 slices have a figure below that bound" in text
+
+
+@pytest.mark.parametrize("x, near, shown, beside", [
+    (0.6, 0.59996, "0.600", "0.59996"),
+    (0.6, 0.5999999982, "0.600", "0.5999999982"),
+    (0.79, 0.78954199, "0.790", "0.78954"),
+    (0.61, 0.6100321456, "0.610", "0.610032"),
+    (-0.25, -0.25004, "-0.250", "-0.25004"),
+])
+def test_a_figure_exact_at_three_places_gets_no_more_beside_a_near_one(
+        x, near, shown, beside):
+    """The near figure carries the digits that part the two. An exact 0.61
+    printed as 0.61000 beside 0.610032, and an exact 0.6 as 0.6."""
+    from evalaudit._types import _agree
+    assert _agree(x, (near,)) == shown
+    assert _agree(near, (x,)) == beside
